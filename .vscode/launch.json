@@ -3,14 +3,12 @@
     "configurations": [
         {
             "name": "Launch",
-            "type": "node",
+            "type": "debugpy",
             "request": "launch",
-            "cwd": "${workspaceRoot}",
-            "program": "${workspaceRoot}/src/index.ts",
-            "outFiles": [
-                "${workspaceRoot}/dist/index.js"
-            ],
-            "sourceMaps": true
+            "module": "markovbot",
+            "cwd": "${workspaceFolder}",
+            "envFile": "${workspaceFolder}/.env",
+            "justMyCode": true
         }
     ]
 }

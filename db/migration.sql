@@ -1,4 +1,4 @@
-create table
+create table if not exists
     messages (
         message_id numeric not null primary key,
         guild_id numeric not null,
@@ -8,14 +8,15 @@ create table
         time timestamp not null
     );
 
-create index messages_user_id_index on messages (user_id);
+create index if not exists messages_guild_user_index on messages (guild_id, user_id);
 
-create index messages_guild_id_index on messages (guild_id);
+create index if not exists messages_channel_user_time_index on messages (channel_id, user_id, time desc);
 
-create index messages_content_index on messages (content);
+create index if not exists messages_channel_time_index on messages (channel_id, time desc);
 
-create index messages_time_index on messages (time);
-
-alter table messages
-add
-    constraint messages_unique_key unique (message_id);
+create table if not exists
+    pending_imports (
+        channel_id numeric not null primary key,
+        user_id numeric null,
+        started timestamp not null default now()
+    );

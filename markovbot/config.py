@@ -38,6 +38,33 @@ def _resolve_proxy() -> tuple[str | None, tuple[str, str] | None, str | None]:
     return sanitized, auth, raw
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    value = os.environ.get(name, "").strip().lower()
+    if not value:
+        return default
+    return value in ("1", "true", "yes", "on")
+
+
+def _env_int(name: str, default: int) -> int:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        raise SystemExit(f"{name} must be an integer.")
+
+
+def _env_float(name: str, default: float) -> float:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        return default
+    try:
+        return float(value)
+    except ValueError:
+        raise SystemExit(f"{name} must be a number.")
+
+
 @dataclass(frozen=True)
 class Config:
     token: str
@@ -49,6 +76,15 @@ class Config:
     proxy_auth: tuple[str, str] | None
     proxy_raw: str | None  # as configured, may contain credentials
     blocked_user_ids: frozenset[str] = field(default_factory=frozenset)
+    embedding_model: str = "intfloat/multilingual-e5-small"
+    semantic_ignored_user_ids: frozenset[str] = frozenset()
+    embedding_device: str | None = None
+    embedding_batch_size: int = 512
+    embedding_token_budget: int = 4096
+    semantic_auto_embed: bool = True
+    duplicate_similarity: float = 0.97
+    mirror_dir: str = "~/.cache/markovbot"
+    mirror_sync_interval: float = 300.0
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -86,4 +122,22 @@ class Config:
             proxy_auth=proxy_auth,
             proxy_raw=proxy_raw,
             blocked_user_ids=blocked,
+            embedding_model=os.environ.get("EMBEDDING_MODEL", "").strip()
+            or "intfloat/multilingual-e5-small",
+            embedding_device=os.environ.get("EMBEDDING_DEVICE", "").strip()
+            or None,
+            embedding_batch_size=_env_int("EMBEDDING_BATCH_SIZE", 512),
+            embedding_token_budget=_env_int("EMBEDDING_TOKEN_BUDGET", 4096),
+            semantic_ignored_user_ids=frozenset(
+                user_id.strip()
+                for user_id in os.environ.get(
+                    "SEMANTIC_IGNORED_USER_IDS", ""
+                ).split(",")
+                if user_id.strip()
+            ),
+            semantic_auto_embed=_env_bool("SEMANTIC_AUTO_EMBED", True),
+            duplicate_similarity=_env_float("DUPLICATE_SIMILARITY", 0.97),
+            mirror_dir=os.environ.get("MIRROR_DIR", "").strip()
+            or "~/.cache/markovbot",
+            mirror_sync_interval=_env_float("MIRROR_SYNC_INTERVAL", 300.0),
         )

@@ -3,47 +3,111 @@ from datetime import datetime
 
 import asyncpg
 
+# Additive, idempotent schema changes, applied at startup. Nothing here
+# rewrites a table or deletes rows:
+# * nullable ``seq`` columns filled from sequences for new rows only (no
+#   table rewrite), so the local mirror can pull deltas by ``seq``;
+# * secondary indexes on message_embeddings that only served reads now
+#   answered by the local mirror are dropped - above all the HNSW index,
+#   whose maintenance made each 4096-row insert cost ~19s of server time.
+MIGRATIONS = (
+    "CREATE TABLE IF NOT EXISTS messages ("
+    " message_id numeric NOT NULL PRIMARY KEY,"
+    " guild_id numeric NOT NULL,"
+    " user_id numeric NOT NULL,"
+    " channel_id numeric NOT NULL,"
+    " content varchar(5000) NOT NULL,"
+    " time timestamp NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS messages_channel_user_time_index"
+    " ON messages (channel_id, user_id, time DESC)",
+    "CREATE INDEX IF NOT EXISTS messages_channel_time_index"
+    " ON messages (channel_id, time DESC)",
+    "CREATE SEQUENCE IF NOT EXISTS messages_seq_seq",
+    "ALTER TABLE messages ADD COLUMN IF NOT EXISTS seq bigint",
+    "ALTER TABLE messages ALTER COLUMN seq"
+    " SET DEFAULT nextval('messages_seq_seq')",
+    "ALTER SEQUENCE messages_seq_seq OWNED BY messages.seq",
+    "CREATE INDEX IF NOT EXISTS messages_seq_index"
+    " ON messages (seq) WHERE seq IS NOT NULL",
+)
+
+SEMANTIC_MIGRATIONS = (
+    "CREATE TABLE IF NOT EXISTS message_embeddings ("
+    " message_id numeric NOT NULL PRIMARY KEY"
+    " REFERENCES messages (message_id) ON DELETE CASCADE,"
+    " guild_id numeric NOT NULL,"
+    " user_id numeric NOT NULL,"
+    " channel_id numeric NOT NULL,"
+    " embedding halfvec(384) NULL,"
+    " content_hash text NULL,"
+    " skipped boolean NOT NULL DEFAULT false,"
+    " duplicate_of numeric NULL,"
+    " embedded_at timestamp NOT NULL DEFAULT now())",
+    "CREATE TABLE IF NOT EXISTS user_style ("
+    " guild_id numeric NOT NULL,"
+    " user_id numeric NOT NULL,"
+    " centroid halfvec(384) NOT NULL,"
+    " message_count integer NOT NULL,"
+    " updated timestamp NOT NULL DEFAULT now(),"
+    " PRIMARY KEY (guild_id, user_id))",
+    "CREATE SEQUENCE IF NOT EXISTS message_embeddings_seq_seq",
+    "ALTER TABLE message_embeddings ADD COLUMN IF NOT EXISTS seq bigint",
+    "ALTER TABLE message_embeddings ALTER COLUMN seq"
+    " SET DEFAULT nextval('message_embeddings_seq_seq')",
+    "ALTER SEQUENCE message_embeddings_seq_seq"
+    " OWNED BY message_embeddings.seq",
+    "CREATE INDEX IF NOT EXISTS message_embeddings_seq_index"
+    " ON message_embeddings (seq) WHERE seq IS NOT NULL",
+    "DROP INDEX IF EXISTS message_embeddings_hnsw_index",
+    "DROP INDEX IF EXISTS message_embeddings_hash_index",
+    "DROP INDEX IF EXISTS message_embeddings_guild_user_index",
+    "DROP INDEX IF EXISTS message_embeddings_guild_channel_index",
+    "DROP INDEX IF EXISTS message_embeddings_duplicate_index",
+    "DROP INDEX IF EXISTS message_embeddings_guild_embedded_index",
+)
+
 
 class Database:
     def __init__(self, dsn: str) -> None:
         self._dsn = dsn
         self._pool: asyncpg.Pool | None = None
         self._lock = asyncio.Lock()
+        self._connection_init = None
 
     async def pool(self) -> asyncpg.Pool:
         if self._pool is None:
             async with self._lock:
                 if self._pool is None:
                     self._pool = await asyncpg.create_pool(
-                        self._dsn, min_size=1, max_size=5
+                        self._dsn,
+                        min_size=1,
+                        max_size=5,
+                        init=self._connection_init,
                     )
         return self._pool
+
+    async def set_connection_init(self, init) -> None:
+        """Install a per-connection init callback; recreates the pool so
+        every connection runs it."""
+        async with self._lock:
+            if self._connection_init is init:
+                return
+            self._connection_init = init
+            if self._pool is not None:
+                pool, self._pool = self._pool, None
+                await pool.close()
+
+    async def migrate(self, semantic: bool) -> None:
+        """Apply the idempotent schema changes. A multi-statement simple
+        query runs as one implicit transaction in one round trip."""
+        statements = MIGRATIONS + (SEMANTIC_MIGRATIONS if semantic else ())
+        pool = await self.pool()
+        await pool.execute(";\n".join(statements))
 
     async def close(self) -> None:
         if self._pool is not None:
             await self._pool.close()
             self._pool = None
-
-    async def fetch_contents(
-        self, guild_id: int, user_id: int | None = None
-    ) -> list[str]:
-        pool = await self.pool()
-        if user_id is not None:
-            rows = await pool.fetch(
-                "SELECT content FROM messages"
-                " WHERE guild_id = $1 AND user_id = $2 AND content <> ''"
-                " ORDER BY random()",
-                guild_id,
-                user_id,
-            )
-        else:
-            rows = await pool.fetch(
-                "SELECT content FROM messages"
-                " WHERE guild_id = $1 AND user_id IS NOT NULL AND content <> ''"
-                " ORDER BY random()",
-                guild_id,
-            )
-        return [row["content"] for row in rows]
 
     async def latest_message_id(
         self, channel_id: int, user_id: int | None = None

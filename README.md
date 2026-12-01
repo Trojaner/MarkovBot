@@ -24,7 +24,17 @@ It also needs the following permissions:
 
 ### Setting up the database
 
-Run the migration.sql file inside the db folder. If you are not using postgresql create a similar table manually instead.
+Run the migration.sql file inside the db folder. If you are not using postgresql create a similar table manually instead. The bot also applies the (additive, idempotent) schema changes itself on startup.
+
+### How data flows
+
+PostgreSQL is the source of truth, but every read the bot does is served from a **local mirror** (`MIRROR_DIR`, default `~/.cache/markovbot`): a SQLite copy of the messages plus a memory-mapped float16 matrix of their embeddings. This keeps commands fast even when the database is far away (high latency, low bandwidth):
+
+- The mirror is seeded once from PostgreSQL (resumable), then kept current by write-through (imports and the embedding backfill update it as they write) and a periodic delta sync on the `seq` columns for rows written by anything else.
+- Markov chains are built and walked by a native extension (`native/`, Rust via PyO3) over a pre-tokenized corpus: milliseconds per chain instead of downloading and re-tokenizing every message.
+- Semantic search, topic samples, style profiles and duplicate detection are exact scans over the local embedding matrix; PostgreSQL only receives writes.
+
+Delete `MIRROR_DIR` to force a full re-seed.
 
 ### Setting up the environment
 
@@ -43,11 +53,30 @@ BOT_OWNER_ID="<your discord id>" # restricts /import command
 #                                   # http://user:pass@host:port and socks5://host:port.
 #                                   # Falls back to HTTPS_PROXY / HTTP_PROXY / ALL_PROXY.
 # BLOCKED_USER_IDS="123,456"        # users that cannot use the bot
+
+# Optional, semantic features (see "Semantic features" below):
+# EMBEDDING_MODEL="intfloat/multilingual-e5-small"
+#                                   # sentence-transformers model; must
+#                                   # produce 384-dimension embeddings
+# EMBEDDING_DEVICE="cpu"            # torch device ("cpu", "cuda", ...);
+#                                   # auto-detected when unset
+# EMBEDDING_TOKEN_BUDGET="4096"     # max rows x padded tokens per model
+#                                   # call; bounds accelerator memory
+# EMBEDDING_BATCH_SIZE="512"        # max texts per model call
+# SEMANTIC_IGNORED_USER_IDS="123"   # users excluded from semantic results
+#                                   # (search, rankings, topic samples)
+#                                   # unless a command targets them directly
+# SEMANTIC_AUTO_EMBED="true"        # embed new messages automatically
+#                                   # in the background (1/true/yes/on)
+# DUPLICATE_SIMILARITY="0.97"       # cosine similarity above which two
+#                                   # messages count as duplicates
+# MIRROR_DIR="~/.cache/markovbot"   # local mirror location
+# MIRROR_SYNC_INTERVAL="300"        # seconds between delta syncs
 ```
 
 ### Running locally
 
-Requires Python 3.11+.
+Requires Python 3.11+ and a Rust toolchain (for the native extension).
 
 ```
 python -m venv .venv
@@ -56,11 +85,20 @@ pip install .
 python -m markovbot
 ```
 
+For development, `pip install maturin && maturin develop --release` builds the extension in place; `pytest` runs the tests (the native chain is checked against the original Python implementation in `tests/reference_chain.py`). `python scripts/mirror_sync.py` applies the migration and seeds/updates the mirror without starting the bot.
+
 ### Running with Docker
 
 ```
 docker compose up --build -d
 ```
+
+The image builds the native extension in a Rust build stage; the mirror lives in the `mirror` volume.
+
+Note: containers cannot use the host GPU on macOS (and need extra setup
+for CUDA on Linux), so embedding for the semantic features runs on the
+CPU inside Docker. For GPU-accelerated embedding (Apple Silicon via MPS
+or NVIDIA via CUDA), run the bot natively instead.
 
 ### Import messages
 
@@ -75,8 +113,39 @@ Regardless of that the bot will try to filter out unparsable messages like links
 After importing you can impersonate any user using the `/impersonate <user> [query]` command.  
 The query parameter is optional and can be a word that the generated message should start with.
 
+### Reply to Messages
+
+`/impersonate-reply <user> [message] [query]` works like `/impersonate`, but sends the generated message as a reply. The message parameter takes a message link or ID from the current channel and defaults to the newest message. Since Discord webhooks cannot send real replies, the impersonated message carries a small quote of the target message with a jump link instead.
+
 ### Hive Mind
 You can also use `/hive [query]` where the bot impersonates the whole discord server as if it was a single person.
+
+## Semantic features
+
+On top of the Markov chains the bot can embed every imported message with a multilingual sentence-transformers model (default: `intfloat/multilingual-e5-small`, works for e.g. English and Turkish alike) and store the vectors in PostgreSQL (and the local mirror). This enables semantic search, topic-focused impersonation, writing-style matching and topic overviews. Embeddings also detect near-duplicate messages (copypasta, spam), which are then excluded from the Markov corpora so they cannot dominate generation.
+
+### Requirements
+
+- The [pgvector](https://github.com/pgvector/pgvector) extension, version 0.7 or newer, must be installed on the database server.
+- The extension must be enabled once by a superuser: `CREATE EXTENSION IF NOT EXISTS vector;` (the bot tries this itself on startup and prints instructions if it lacks the permission). The full schema is in `db/migration.sql`.
+- The Python dependencies (`sentence-transformers`, `torch`, `pgvector`, `scikit-learn`) are installed with the bot. Note that torch makes the Docker image considerably larger. When running with Docker, mount a volume for the Hugging Face model cache (e.g. `~/.cache/huggingface` or set `HF_HOME`) so the embedding model is not re-downloaded on every container start.
+
+If pgvector or the model dependencies are missing, all regular features keep working; only the semantic commands are disabled.
+
+### Embedding messages
+
+Run `/embed` (bot owner only) to embed all imported messages. Texts are batched by token budget (`EMBEDDING_TOKEN_BUDGET`) rather than row count, and accelerator memory is released after each run. Progress is reported in the reply; the backfill is resumable, so interruptions are harmless. `SEMANTIC_AUTO_EMBED` (enabled by default) controls all automatic embedding: both the backfill that starts after every `/import` and the periodic background pass that picks up new messages. Disable it and messages are only embedded when you run `/embed`. Embedding also builds a per-user style profile (used by `/whosaidit` and `/soulmate`) for every user with at least 30 embedded messages.
+
+### Semantic commands
+
+- `/embed` — owner only. Sets up the schema if needed and embeds all messages that have not been processed yet, marking duplicates and refreshing style profiles.
+- `/impersonate-topic <user> <topic>` — like `/impersonate`, but builds the Markov chain only from the user's messages that are semantically about the given topic, so the generated message stays on topic.
+- `/search <query> [user] [channel]` — semantic search over the imported messages; finds messages by meaning, not keywords. Results (with jump links) are only shown to you. Optionally restrict to one user and/or channel.
+- `/whosaidit <phrase>` — guesses which users would most plausibly say the given phrase by comparing it against everyone's writing-style profile.
+- `/soulmate <user>` — finds the users whose overall writing style is most similar to the given user's.
+- `/altdetector [threshold]` — lists user pairs whose writing styles match above the threshold (default 90%) — a hint for alt accounts, not proof.
+- `/topics [channel] [days]` — clusters a sample of the server's messages and shows what the server (or one channel, optionally only the last N days) talks about, with an example message per topic.
+- `/stats <user> [topic]` — profile card for a user: message and duplicate counts, their top topics, style distinctiveness, closest style match and signature phrases. With a topic it shows how much the user talks about it compared to the server average, plus their closest real message on it. Falls back to plain phrase statistics when the semantic features are not set up.
 
 ## Todo:
 

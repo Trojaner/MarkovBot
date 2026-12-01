@@ -9,3 +9,8 @@ services:
     env_file:
       - path: .env
         required: true
+    volumes:
+      - mirror:/data
+
+volumes:
+  mirror:

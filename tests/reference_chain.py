@@ -1,4 +1,4 @@
-"""A variable-order Markov chain.
+"""Reference: the original pure-Python chain, kept to check the native port.
 
 Contexts of order 1..max_order live in one flat hash map keyed by tuples of
 casefolded, interned tokens (which hash and compare faster than joined

@@ -11,7 +11,9 @@ from typing import TYPE_CHECKING
 import aiohttp
 import discord
 
-from . import embeds, generator
+from . import embeds
+from .markov import generator 
+from .semantic import backfill as semantic_backfill
 from .util import try_message
 
 if TYPE_CHECKING:
@@ -103,6 +105,8 @@ async def _run_import(
         if not batch:
             return
         await bot.db.insert_messages(batch)
+        await bot.mirror.loaded.wait()
+        await bot.mirror.add_messages(batch)
         count += len(batch)
         batch = []
         print(f"/import: #{channel.name}: imported messages: {count}")
@@ -185,6 +189,13 @@ async def _run_import(
 
     await flush()
     generator.invalidate_cache()
+
+    # Best-effort: imports must never fail because of semantic issues.
+    try:
+        if bot.config.semantic_auto_embed:
+            semantic_backfill.kick(bot)
+    except Exception as exc:
+        print(f"/import: could not start embedding backfill: {exc}")
 
     if bot.import_state_ok:
         await bot.db.remove_pending_import(channel.id)

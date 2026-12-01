@@ -1,66 +1,23 @@
 from __future__ import annotations
 
 import asyncio
-import time
 import traceback
 from typing import TYPE_CHECKING
 
-import aiohttp
 import discord
 
-from . import embeds, generator, importer
-from .util import try_message
+from . import generator
+from .. import embeds, importer
+from ..semantic import userstats
+from ..util import is_blocked, safe_defer, try_message
 
 if TYPE_CHECKING:
-    from .bot import MarkovBot
+    from ..bot import MarkovBot
 
 
 class MarkovCog(discord.Cog):
     def __init__(self, bot: "MarkovBot") -> None:
         self.bot = bot
-
-    def _blocked(self, ctx: discord.ApplicationContext) -> bool:
-        return str(ctx.author.id) in self.bot.config.blocked_user_ids
-
-    @staticmethod
-    async def _safe_defer(
-        ctx: discord.ApplicationContext, ephemeral: bool = False
-    ) -> bool:
-        """Defer, tolerating interactions that expired in transit.
-
-        Discord gives 3 seconds to acknowledge; on a slow gateway path the
-        defer can fail with 10062 Unknown interaction.
-        """
-        name = ctx.command.qualified_name if ctx.command else "<unknown>"
-        age = (
-            discord.utils.utcnow() - ctx.interaction.created_at
-        ).total_seconds()
-        started = time.perf_counter()
-        try:
-            await ctx.defer(ephemeral=ephemeral)
-        except discord.NotFound:
-            rest = time.perf_counter() - started
-            print(
-                f"/{name}: interaction expired before it could be"
-                f" acknowledged (was already {age:.2f}s old when received;"
-                f" defer attempt took {rest:.2f}s). The gateway or REST"
-                " path (proxy?) is too slow."
-            )
-            return False
-        except (discord.HTTPException, aiohttp.ClientError, OSError) as exc:
-            print(
-                f"/{name}: could not acknowledge interaction"
-                f" (age {age:.2f}s): {exc}"
-            )
-            return False
-
-        took = time.perf_counter() - started
-        if age + took > 1.5:
-            print(
-                f"/{name}: slow interaction path - event age {age:.2f}s,"
-                f" defer round-trip {took:.2f}s."
-            )
-        return True
 
     @discord.slash_command(name="impersonate", description="Impersonate a user")
     @discord.option("user", discord.Member, description="User to impersonate.")
@@ -73,13 +30,62 @@ class MarkovCog(discord.Cog):
         user: discord.Member,
         query: str | None,
     ) -> None:
-        if not await self._safe_defer(ctx, ephemeral=True):
+        if not await safe_defer(ctx, ephemeral=True):
             return
-        if self._blocked(ctx):
+        if is_blocked(self.bot, ctx):
             await try_message(ctx.delete(), "delete deferred reply")
             return
 
         await generator.impersonate(self.bot, ctx, member=user, query=query)
+
+    @discord.slash_command(
+        name="impersonate-reply",
+        description="Impersonate a user, replying to a message",
+    )
+    @discord.option("user", discord.Member, description="User to impersonate.")
+    @discord.option(
+        "message",
+        str,
+        description="Link or ID of the message to reply to."
+        " Defaults to the newest message in the channel.",
+        required=False,
+        default=None,
+    )
+    @discord.option(
+        "query", str, description="Markov query.", required=False, default=None
+    )
+    async def impersonate_reply(
+        self,
+        ctx: discord.ApplicationContext,
+        user: discord.Member,
+        message: str | None,
+        query: str | None,
+    ) -> None:
+        if not await safe_defer(ctx, ephemeral=True):
+            return
+        if is_blocked(self.bot, ctx):
+            await try_message(ctx.delete(), "delete deferred reply")
+            return
+
+        channel = ctx.channel
+        if not isinstance(channel, discord.TextChannel):
+            await try_message(
+                ctx.followup.send("Cannot run command here.", ephemeral=True),
+                "send 'cannot run here' notice",
+            )
+            return
+
+        target = await generator.resolve_reply_target(channel, message)
+        if isinstance(target, str):
+            await try_message(
+                ctx.followup.send(target, ephemeral=True),
+                "send reply target notice",
+            )
+            return
+
+        await generator.impersonate(
+            self.bot, ctx, member=user, query=query, reply_to=target
+        )
 
     @discord.slash_command(
         name="hive",
@@ -91,32 +97,36 @@ class MarkovCog(discord.Cog):
     async def hive(
         self, ctx: discord.ApplicationContext, query: str | None
     ) -> None:
-        if not await self._safe_defer(ctx, ephemeral=True):
+        if not await safe_defer(ctx, ephemeral=True):
             return
-        if self._blocked(ctx):
+        if is_blocked(self.bot, ctx):
             await try_message(ctx.delete(), "delete deferred reply")
             return
 
         await generator.impersonate(self.bot, ctx, query=query, limit=50000)
 
     @discord.slash_command(name="stats", description="Get stats about a user")
-    @discord.option("user", discord.Member, description="User to impersonate.")
+    @discord.option("user", discord.Member, description="User to profile.")
     @discord.option(
-        "query", str, description="The token to lookup.", required=False, default=None
+        "topic",
+        str,
+        description="Topic or word to analyze.",
+        required=False,
+        default=None,
     )
     async def stats(
         self,
         ctx: discord.ApplicationContext,
         user: discord.Member,
-        query: str | None,
+        topic: str | None,
     ) -> None:
-        if not await self._safe_defer(ctx):
+        if not await safe_defer(ctx):
             return
-        if self._blocked(ctx):
+        if is_blocked(self.bot, ctx):
             await try_message(ctx.delete(), "delete deferred reply")
             return
 
-        await generator.generate_stats(self.bot, ctx, member=user, query=query)
+        await userstats.generate_stats(self.bot, ctx, member=user, topic=topic)
 
     @discord.slash_command(
         name="import", description="Import messages to database."
@@ -137,7 +147,7 @@ class MarkovCog(discord.Cog):
         channel: discord.TextChannel,
         user: discord.Member | None,
     ) -> None:
-        if not await self._safe_defer(ctx):
+        if not await safe_defer(ctx):
             return
 
         if str(ctx.author.id) != (self.bot.config.bot_owner_id or ""):

@@ -17,3 +17,8 @@ logs
 
 # Misc
 .DS_Store
+
+# Native build
+native/target/
+markovbot/*.so
+markovbot/*.pyd

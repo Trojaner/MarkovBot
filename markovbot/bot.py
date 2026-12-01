@@ -3,12 +3,18 @@ import asyncio
 import aiohttp
 import discord
 
-from . import importer
-from .commands import MarkovCog
+from . import importer, semantic
+from .markov.commands import MarkovCog
 from .config import Config
 from .db import Database
+from .mirror import Mirror
+from .semantic import backfill as semantic_backfill
+from .semantic.embedder import get_embedder
+from .semantic.store import SemanticStore
 
 IMPORT_RESUME_INTERVAL = 300.0
+AUTO_EMBED_INITIAL_DELAY = 60.0
+AUTO_EMBED_INTERVAL = 900.0
 
 
 def _proxy_kwargs(config: Config) -> dict:
@@ -42,14 +48,36 @@ class MarkovBot(discord.Bot):
 
         self.config = config
         self.db = Database(config.connection_string)
+        self.mirror = Mirror(config, self.db)
+        self.semantic = SemanticStore(self.db, config, self.mirror)
+        self._storage_started = False
         self._stale_commands_cleaned = False
         self._import_resumer_started = False
         self.active_imports: set[int] = set()
         self.import_state_ok = False
+        self.semantic_backfill_running = False
+        self.semantic_backfill_pending = False
         self.add_cog(MarkovCog(self))
+        semantic.setup(self)
+
+    async def _start_storage(self) -> None:
+        """Schema check and migration, then the local mirror: load the
+        local copy, then keep it synced in the background."""
+        await self.semantic.ensure_schema()
+        await self.db.migrate(semantic=self.semantic.available)
+        self.mirror.semantic = self.semantic.available
+        await self.mirror.start()
+        asyncio.create_task(
+            self.mirror.run_sync_loop(self.config.mirror_sync_interval)
+        )
+        if self.config.semantic_auto_embed and self.semantic.available:
+            asyncio.create_task(self._auto_embed_loop())
 
     async def on_ready(self) -> None:
         print(f"Logged in as {self.user} ({self.user.id}).")
+        if not self._storage_started:
+            self._storage_started = True
+            await self._start_storage()
         if self.latency == self.latency:  # not NaN once a heartbeat was acked
             print(f"Gateway latency: {self.latency * 1000:.0f} ms")
 
@@ -70,6 +98,24 @@ class MarkovBot(discord.Bot):
             asyncio.create_task(self._import_resume_loop())
         else:
             asyncio.create_task(self._resume_pending_imports())
+
+    async def _auto_embed_loop(self) -> None:
+        await asyncio.sleep(AUTO_EMBED_INITIAL_DELAY)
+        while not self.is_closed():
+            try:
+                if not self.semantic.available:
+                    await self.semantic.ensure_schema(verbose=False)
+                if (
+                    self.semantic.available
+                    and self.mirror.embeddings_ready.is_set()
+                    and not self.semantic_backfill_running
+                    and semantic_backfill.has_unprocessed(self)
+                    and await get_embedder(self.config).available()
+                ):
+                    semantic_backfill.kick(self)
+            except Exception as exc:
+                print(f"Auto-embed check failed: {exc}")
+            await asyncio.sleep(AUTO_EMBED_INTERVAL)
 
     async def _import_resume_loop(self) -> None:
         while not self.is_closed():
@@ -115,4 +161,5 @@ class MarkovBot(discord.Bot):
 
     async def close(self) -> None:
         await self.db.close()
+        self.mirror.close()
         await super().close()

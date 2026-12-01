@@ -14,9 +14,60 @@ create index if not exists messages_channel_user_time_index on messages (channel
 
 create index if not exists messages_channel_time_index on messages (channel_id, time desc);
 
+-- Insertion order for the mirror's delta sync. Nullable with a sequence
+-- default, so adding it does not rewrite existing rows.
+create sequence if not exists messages_seq_seq;
+alter table messages add column if not exists seq bigint;
+alter table messages alter column seq set default nextval('messages_seq_seq');
+alter sequence messages_seq_seq owned by messages.seq;
+create index if not exists messages_seq_index on messages (seq) where seq is not null;
+
 create table if not exists
     pending_imports (
         channel_id numeric not null primary key,
         user_id numeric null,
         started timestamp not null default now()
     );
+
+-- Semantic features; requires pgvector >= 0.7.
+create extension if not exists vector;
+
+create table if not exists
+    message_embeddings (
+        message_id numeric not null primary key
+            references messages (message_id) on delete cascade,
+        guild_id numeric not null,
+        user_id numeric not null,
+        channel_id numeric not null,
+        embedding halfvec(384) null,
+        content_hash text null,
+        skipped boolean not null default false,
+        duplicate_of numeric null,
+        embedded_at timestamp not null default now()
+    );
+
+-- Reads of embeddings (search, dedup, sampling) are served by the bot's
+-- local mirror, so message_embeddings carries no secondary indexes beyond
+-- seq: index maintenance (above all HNSW) dominated insert cost.
+drop index if exists message_embeddings_hnsw_index;
+drop index if exists message_embeddings_hash_index;
+drop index if exists message_embeddings_guild_user_index;
+drop index if exists message_embeddings_guild_channel_index;
+drop index if exists message_embeddings_duplicate_index;
+drop index if exists message_embeddings_guild_embedded_index;
+
+create table if not exists
+    user_style (
+        guild_id numeric not null,
+        user_id numeric not null,
+        centroid halfvec(384) not null,
+        message_count integer not null,
+        updated timestamp not null default now(),
+        primary key (guild_id, user_id)
+    );
+
+create sequence if not exists message_embeddings_seq_seq;
+alter table message_embeddings add column if not exists seq bigint;
+alter table message_embeddings alter column seq set default nextval('message_embeddings_seq_seq');
+alter sequence message_embeddings_seq_seq owned by message_embeddings.seq;
+create index if not exists message_embeddings_seq_index on message_embeddings (seq) where seq is not null;

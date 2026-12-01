@@ -183,3 +183,33 @@ def test_dedup(loaded):
     assert result[3] == int(snap.message_id[target_old])
     assert result[4] == 5001
     assert result[5] is None  # same text, other guild
+
+
+def test_edit_and_soft_delete(loaded, tmp_path):
+    mirror, store, idx, _, _ = loaded
+    snap = mirror.snapshot()
+    target = int(snap.message_id[idx[0]])
+    before = asyncio.run(store.counts())
+
+    assert asyncio.run(mirror.update_content(target, "an entirely new edited text here"))
+    snap = mirror.snapshot()
+    row = int(mirror.indices_of([target])[0])
+    assert snap.state[row] == 0 and snap.usable[row]
+    assert mirror.contents([row]) == ["an entirely new edited text here"]
+    chain = mirror.corpus.build_chain([row])
+    assert chain.successors(["entirely", "new"]) == [("edited", 1)]
+    assert not asyncio.run(mirror.update_content(424242, "unknown message"))
+
+    assert asyncio.run(mirror.mark_deleted([target, 424242])) == 1
+    snap = mirror.snapshot()
+    assert snap.deleted[row]
+    assert asyncio.run(store.counts())[0] == before[0] - 1  # neither embedded nor counted
+    rows = asyncio.run(store.search(GUILD, np.ones(384, dtype=np.float32), limit=300))
+    assert target not in [r[0] for r in rows]
+
+    again = Mirror(make_config(tmp_path), db=None)
+    asyncio.run(again.start())
+    reloaded = again.snapshot()
+    assert reloaded.deleted[row] and again.contents([row]) == ["an entirely new edited text here"]
+    assert again.corpus.build_chain([row]).successors(["entirely", "new"]) == [("edited", 1)]
+    again.close()

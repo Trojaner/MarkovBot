@@ -7,12 +7,33 @@ from typing import TYPE_CHECKING
 import discord
 
 from . import generator
-from .. import embeds, importer
+from .. import embeds, i18n, importer
+from ..i18n import Strings
 from ..semantic import userstats
 from ..util import is_blocked, safe_defer, try_message
 
 if TYPE_CHECKING:
     from ..bot import MarkovBot
+
+
+T = Strings({
+    "permission_denied": ("Permission denied.", "Bu komutu kullanma yetkin yok."),
+    "server_only": ("This only works in a server.", "Bu komut yalnızca sunucularda çalışır."),
+    "language_set_title": ("Language updated", "Dil güncellendi"),
+    "language_set": (
+        "I will answer in **{name}** on this server from now on.",
+        "Bu sunucuda artık **{name}** yanıt vereceğim.",
+    ),
+    "cannot_run_here": ("Cannot run command here.", "Bu komut burada kullanılamaz."),
+    "outdated_command": (
+        "This command registration was outdated and has been refreshed - please try again.",
+        "Bu komutun kaydı eskimişti ve yenilendi, lütfen tekrar dene.",
+    ),
+    "command_error": (
+        "An error occurred, please try again later.",
+        "Bir hata oluştu, lütfen daha sonra tekrar dene.",
+    ),
+})
 
 
 class MarkovCog(discord.Cog):
@@ -67,15 +88,16 @@ class MarkovCog(discord.Cog):
             await try_message(ctx.delete(), "delete deferred reply")
             return
 
+        lang = i18n.of(self.bot, ctx)
         channel = ctx.channel
         if not isinstance(channel, discord.TextChannel):
             await try_message(
-                ctx.followup.send("Cannot run command here.", ephemeral=True),
+                ctx.followup.send(T(lang, "cannot_run_here"), ephemeral=True),
                 "send 'cannot run here' notice",
             )
             return
 
-        target = await generator.resolve_reply_target(channel, message)
+        target = await generator.resolve_reply_target(channel, message, lang)
         if isinstance(target, str):
             await try_message(
                 ctx.followup.send(target, ephemeral=True),
@@ -151,13 +173,48 @@ class MarkovCog(discord.Cog):
             return
 
         if str(ctx.author.id) != (self.bot.config.bot_owner_id or ""):
-            denied = embeds.error()
-            denied.description = "Permission denied."
+            lang = i18n.of(self.bot, ctx)
+            denied = embeds.error(lang=lang)
+            denied.description = T(lang, "permission_denied")
             await try_message(ctx.edit(embed=denied), "send permission notice")
             return
 
         user_id = user.id if user else None
         await importer.run_import(self.bot, channel, user_id=user_id, ctx=ctx)
+
+    @discord.slash_command(
+        name="language", description="Set the language the bot answers in on this server."
+    )
+    @discord.option(
+        "language",
+        str,
+        description="Output language for this server.",
+        choices=[
+            discord.OptionChoice(name, value) for value, name in i18n.LANGUAGES.items()
+        ],
+    )
+    async def set_language(
+        self, ctx: discord.ApplicationContext, language: str
+    ) -> None:
+        if not await safe_defer(ctx, ephemeral=True):
+            return
+        lang = i18n.of(self.bot, ctx)
+        # Same rule as /import: only the bot owner may change it.
+        if str(ctx.author.id) != (self.bot.config.bot_owner_id or ""):
+            denied = embeds.error(lang=lang)
+            denied.description = T(lang, "permission_denied")
+            await try_message(ctx.edit(embed=denied), "send permission notice")
+            return
+        if ctx.guild is None:
+            await try_message(ctx.edit(content=T(lang, "server_only")), "send server-only notice")
+            return
+        language = i18n.normalize(language)
+        await self.bot.db.set_guild_language(ctx.guild.id, language)
+        self.bot.languages[ctx.guild.id] = language
+        done = embeds.success(T(language, "language_set_title"), lang=language)
+        done.description = T(language, "language_set", name=i18n.LANGUAGES[language])
+        await try_message(ctx.edit(embed=done), "send language confirmation")
+        print(f"{ctx.author.name} sets the language of {ctx.guild.name} to {language}")
 
     @discord.Cog.listener()
     async def on_unknown_application_command(
@@ -167,11 +224,10 @@ class MarkovCog(discord.Cog):
         # "Application did not respond"; the sync in on_ready cleans them up.
         name = (interaction.data or {}).get("name", "<unknown>")
         print(f"Unknown application command invoked: {name}")
+        lang = i18n.language(self.bot, interaction.guild_id)
         await try_message(
             interaction.response.send_message(
-                "This command registration was outdated and has been"
-                " refreshed - please try again.",
-                ephemeral=True,
+                T(lang, "outdated_command"), ephemeral=True
             ),
             "acknowledge unknown command",
         )
@@ -186,8 +242,9 @@ class MarkovCog(discord.Cog):
         print(f"An error occurred in '{command_name}' command.")
         traceback.print_exception(type(error), error, error.__traceback__)
 
-        failure = embeds.error()
-        failure.description = "An error occurred, please try again later."
+        lang = i18n.of(self.bot, ctx)
+        failure = embeds.error(lang=lang)
+        failure.description = T(lang, "command_error")
 
         if ctx.interaction.response.is_done():
             sent = await try_message(

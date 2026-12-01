@@ -1,39 +1,75 @@
-"""Semantic user profile behind /stats: message counts, top topics,
-style distinctiveness and topical affinity, with a plain n-gram
-fallback when the semantic features are not set up."""
+"""/stats: without a topic, a rendered profile card (see
+insights.profile for the analysis and insights.card for the image);
+with a topic, the member's affinity to it as an embed."""
 
 from __future__ import annotations
 
 import asyncio
+import io
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 import discord
 
-from .. import embeds
+from .. import embeds, i18n
+from ..games import display_name
+from ..i18n import Strings
+from ..insights import card
+from ..insights.profile import ProfileEngine
 from ..markov import generator
 from ..util import try_message
 from .embedder import get_embedder
-from .topics import _cluster
 
 if TYPE_CHECKING:
     from ..bot import MarkovBot
 
 TOPIC_SIMILARITY = 0.78
-PROFILE_SAMPLE_LIMIT = 5000
 BASELINE_SAMPLE_LIMIT = 10000
 MIN_CLUSTER_MESSAGES = 60
-TOP_TOPICS = 4
 TOP_PHRASES = 5
 QUOTE_MAX_CHARS = 150
 
+T = Strings({
+    "server_only": ("Cannot run command here.", "Bu komut burada çalışmaz."),
+    "cache_loading": (
+        "The message cache is still loading — try again in a minute.",
+        "Mesaj önbelleği hâlâ yükleniyor — bir dakika sonra tekrar dene.",
+    ),
+    "no_messages": (
+        "No messages from {name} yet.",
+        "Henüz mesaj yok (kullanıcı: {name}).",
+    ),
+    "semantic_footer": (
+        "Semantic insights unavailable — run /embed to enable.",
+        "Anlamsal analizler kullanılamıyor — açmak için /embed çalıştır.",
+    ),
+    "on_topic": ("On this topic", "Bu konuda"),
+    "on_topic_count": (
+        "{count} messages · {share} of their messages",
+        "{count} mesaj · tüm mesajlarına oranı {share}",
+    ),
+    "vs_server": (
+        "{ratio}× the server average",
+        "Sunucu ortalamasının {ratio} katı",
+    ),
+    "closest": ("Closest message", "En yakın mesaj"),
+    "nothing_on_topic": (
+        "Nothing on this topic from {name}.",
+        "Bu konuda hiç mesaj yok (kullanıcı: {name}).",
+    ),
+    "phrases": ("Phrases with “{needle}”", "“{needle}” geçen ifadeler"),
+})
 
-def _phrase_lines(pairs, message_count: int) -> str:
+
+def _phrase_lines(pairs, message_count: int, lang: str = "en") -> str:
     lines = []
     for ngram, frequency in pairs:
         if not ngram:
             continue
-        share = frequency / message_count * 100
-        lines.append(f"{ngram} — {frequency} ({share:.1f}%)")
+        share = frequency / message_count
+        lines.append(
+            f"{ngram} — {i18n.num(lang, frequency)} ({i18n.pct(lang, share, 1)})"
+        )
     return "\n".join(lines)
 
 
@@ -50,18 +86,113 @@ async def _semantic_ok(bot: "MarkovBot") -> bool:
     return await get_embedder(bot.config).available()
 
 
+def profile_engine(bot: "MarkovBot") -> ProfileEngine:
+    engine = getattr(bot, "_profile_engine", None)
+    if engine is None:
+        engine = ProfileEngine(
+            bot.mirror,
+            generator.load_stopwords(bot.config.tokenizer_languages),
+            bot.config.tokenizer_languages,
+        )
+        bot._profile_engine = engine
+    return engine
+
+
+async def warm_profiles(bot: "MarkovBot") -> None:
+    """Build the per-guild caches ahead of the first /stats (the style
+    markers of every message are the slow part)."""
+    await bot.mirror.messages_ready.wait()
+    engine = profile_engine(bot)
+    for guild in list(bot.guilds):
+        try:
+            await asyncio.to_thread(engine.warm, guild.id, bot.semantic.ready)
+        except Exception as exc:  # warming is an optimization only
+            print(f"Profile warm-up failed for {guild.id}: {exc!r}")
+
+
+async def _profile_card(
+    bot: "MarkovBot",
+    ctx: discord.ApplicationContext,
+    member: discord.Member,
+    lang: str,
+) -> None:
+    guild = ctx.guild
+    if not bot.mirror.messages_ready.is_set():
+        await try_message(
+            ctx.followup.send(T(lang, "cache_loading"), ephemeral=True),
+            "send cache-loading notice",
+        )
+        return
+    ignored = frozenset(int(u) for u in bot.config.semantic_ignored_user_ids)
+    profile = await asyncio.to_thread(
+        profile_engine(bot).build,
+        guild.id,
+        member.id,
+        bot.config.display_timezone,
+        semantic=bot.semantic.ready,
+        ignored=ignored,
+    )
+    if profile is None:
+        await try_message(
+            ctx.edit(
+                embed=embeds.info(
+                    T(lang, "no_messages", name=member.display_name), lang=lang
+                )
+            ),
+            "send empty stats",
+        )
+        return
+
+    wanted = [p.user_id for p in profile.partners]
+    if profile.twin:
+        wanted.append(profile.twin[0])
+    wanted = list(dict.fromkeys(wanted))
+    resolved = await asyncio.gather(*(display_name(bot, guild, u) for u in wanted))
+    names = dict(zip(wanted, resolved))
+    channel_names = {}
+    for channel_id, _ in profile.channels:
+        channel = guild.get_channel_or_thread(channel_id)
+        if channel is not None:
+            channel_names[channel_id] = channel.name
+    try:
+        avatar = await member.display_avatar.with_size(256).read()
+    except (discord.HTTPException, discord.NotFound):
+        avatar = None
+
+    png = await asyncio.to_thread(
+        card.render,
+        profile,
+        display_name=member.display_name,
+        guild_name=guild.name,
+        names=names,
+        channel_names=channel_names,
+        avatar=avatar,
+        generated=datetime.now(timezone.utc),
+        lang=lang,
+    )
+    file = discord.File(io.BytesIO(png), filename=f"stats-{member.id}.png")
+    await try_message(
+        ctx.edit(content=None, embed=None, file=file), "send stats card"
+    )
+
+
 async def generate_stats(
     bot: "MarkovBot",
     ctx: discord.ApplicationContext,
     member: discord.Member,
     topic: str | None = None,
 ) -> None:
+    lang = i18n.of(bot, ctx)
     guild = ctx.guild
     if guild is None:
         await try_message(
-            ctx.followup.send("Cannot run command here.", ephemeral=True),
+            ctx.followup.send(T(lang, "server_only"), ephemeral=True),
             "send 'cannot run here' notice",
         )
+        return
+
+    if not topic:
+        await _profile_card(bot, ctx, member, lang)
         return
 
     result = await generator.build_chain(bot, ctx, user_id=member.id)
@@ -70,122 +201,19 @@ async def generate_stats(
     chain, message_count = result
 
     semantic_ok = await _semantic_ok(bot)
-    if topic:
-        embed = embeds.info(
-            f"{member.display_name} · “{_snippet(topic, 60)}”"
-        )
-    else:
-        embed = embeds.info(member.display_name)
+    embed = embeds.info(
+        f"{member.display_name} · “{_snippet(topic, 60)}”", lang=lang
+    )
     embed.set_thumbnail(url=member.display_avatar.url)
-
-    if topic:
-        await _topic_stats(
-            bot, embed, guild, member, chain, message_count, topic,
-            semantic_ok,
-        )
-    else:
-        await _profile_stats(
-            bot, embed, guild, member, chain, message_count, semantic_ok
-        )
+    await _topic_stats(
+        bot, embed, guild, member, chain, message_count, topic, semantic_ok,
+        lang,
+    )
 
     if not semantic_ok:
-        embed.set_footer(
-            text="Semantic insights unavailable — run /embed to enable."
-        )
+        embed.set_footer(text=T(lang, "semantic_footer"))
 
     await try_message(ctx.edit(embed=embed), "update stats message")
-
-
-async def _profile_stats(
-    bot: "MarkovBot",
-    embed: discord.Embed,
-    guild: discord.Guild,
-    member: discord.Member,
-    chain,
-    message_count: int,
-    semantic_ok: bool,
-) -> None:
-    store = bot.semantic
-
-    if semantic_ok:
-        total, embedded, duplicates = await store.user_counts(
-            guild.id, member.id
-        )
-        lines = [
-            f"{total} imported · {message_count} parsable"
-            f" · {embedded} embedded"
-        ]
-        if embedded + duplicates:
-            repeated = duplicates / (embedded + duplicates)
-            lines.append(
-                f"{duplicates} duplicates ({repeated:.1%} repeated)"
-            )
-        embed.add_field(
-            name="Messages", value="\n".join(lines), inline=False
-        )
-
-        contents, matrix = await store.sample_embeddings(
-            guild.id, user_id=member.id, limit=PROFILE_SAMPLE_LIMIT
-        )
-        if len(contents) >= MIN_CLUSTER_MESSAGES:
-            stopwords = generator.load_stopwords(
-                bot.config.tokenizer_languages
-            )
-            clusters = await asyncio.to_thread(
-                _cluster, contents, matrix, stopwords
-            )
-            lines = [
-                f"{count / len(contents):.0%} · {label}"
-                for label, count, _ in clusters[:TOP_TOPICS]
-            ]
-            embed.add_field(
-                name="Top topics", value="\n".join(lines), inline=False
-            )
-
-        centroid = await store.user_centroid(guild.id, member.id)
-        if centroid is not None:
-            lines = []
-            matches = await store.top_style_matches(
-                guild.id, centroid, limit=1, exclude_user_id=member.id
-            )
-            if matches:
-                match_id, similarity, _ = matches[0]
-                match = guild.get_member(match_id)
-                # A mention renders clickable in field values and never
-                # pings from an embed.
-                who = match.mention if match else f"<@{match_id}>"
-                lines.append(
-                    f"Closest style: {who}"
-                    f" ({max(similarity, 0.0):.0%} match)"
-                )
-            percentile = await store.style_percentile(guild.id, member.id)
-            if percentile is not None:
-                lines.append(
-                    "More distinctive than"
-                    f" {percentile:.0f}% of profiled users"
-                )
-            if lines:
-                embed.add_field(
-                    name="Style", value="\n".join(lines), inline=False
-                )
-    else:
-        embed.add_field(
-            name="Messages",
-            value=f"{message_count} parsable messages",
-            inline=False,
-        )
-
-    phrases = _phrase_lines(
-        chain.top_ngram_frequency(
-            TOP_PHRASES,
-            stopwords=generator.load_stopwords(bot.config.tokenizer_languages),
-        ),
-        message_count,
-    )
-    if phrases:
-        embed.add_field(
-            name="Signature phrases", value=phrases, inline=False
-        )
 
 
 async def _topic_stats(
@@ -197,6 +225,7 @@ async def _topic_stats(
     message_count: int,
     topic: str,
     semantic_ok: bool,
+    lang: str = "en",
 ) -> None:
     store = bot.semantic
 
@@ -228,15 +257,23 @@ async def _topic_stats(
         if embedded and on_topic:
             share = on_topic / embedded
             lines = [
-                f"{on_topic} messages"
-                f" · {share:.1%} of their messages"
+                T(
+                    lang,
+                    "on_topic_count",
+                    count=i18n.num(lang, on_topic),
+                    share=i18n.pct(lang, share, 1),
+                )
             ]
             if guild_share:
                 lines.append(
-                    f"{share / guild_share:.1f}× the server average"
+                    T(
+                        lang,
+                        "vs_server",
+                        ratio=i18n.num(lang, share / guild_share, 1),
+                    )
                 )
             embed.add_field(
-                name="On this topic",
+                name=T(lang, "on_topic"),
                 value="\n".join(lines),
                 inline=False,
             )
@@ -246,19 +283,17 @@ async def _topic_stats(
             if best:
                 content, similarity = best[0]
                 embed.add_field(
-                    name="Closest message",
+                    name=T(lang, "closest"),
                     value=(
                         f"_{_snippet(content, QUOTE_MAX_CHARS)}_"
-                        f" ({similarity:.0%})"
+                        f" ({i18n.pct(lang, similarity)})"
                     ),
                     inline=False,
                 )
         else:
             embed.add_field(
-                name="On this topic",
-                value=(
-                    f"Nothing on this topic from {member.display_name}."
-                ),
+                name=T(lang, "on_topic"),
+                value=T(lang, "nothing_on_topic", name=member.display_name),
                 inline=False,
             )
 
@@ -270,10 +305,11 @@ async def _topic_stats(
             generator.load_stopwords(bot.config.tokenizer_languages),
         ),
         message_count,
+        lang,
     )
     if phrases:
         embed.add_field(
-            name=f"Phrases with “{_snippet(needle, 30)}”",
+            name=T(lang, "phrases", needle=_snippet(needle, 30)),
             value=phrases,
             inline=False,
         )

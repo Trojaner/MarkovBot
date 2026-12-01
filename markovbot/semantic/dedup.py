@@ -108,6 +108,7 @@ def find_duplicates(
             (snap.guild_id == guild_id)
             & (snap.state == STATE_EMBEDDED)
             & ~snap.duplicate
+            & ~snap.deleted
         )
         batch = np.ascontiguousarray(vectors[rows], dtype=np.float32)
         best_sim, best_idx = _near_targets(snap, candidates, batch, ids, device)

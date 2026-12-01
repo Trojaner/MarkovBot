@@ -19,6 +19,8 @@ It also needs the following permissions:
 - Send Messages
 - Read Message History
 - Manage Webhooks for channels where it can auto-reply or impersonate users
+- Add Reactions and Embed Links (for the "said before" replies and command results)
+- Attach Files (charts)
 
 ## How to run
 
@@ -72,6 +74,21 @@ BOT_OWNER_ID="<your discord id>" # restricts /import command
 #                                   # messages count as duplicates
 # MIRROR_DIR="~/.cache/markovbot"   # local mirror location
 # MIRROR_SYNC_INTERVAL="300"        # seconds between delta syncs
+# LIVE_INGEST="imported"            # store new messages as they are posted:
+#                                   # "imported" (channels imported before),
+#                                   # "all" (every visible channel) or "off"
+# SAID_BEFORE="true"                # reply with ♻️ when someone repeats
+#                                   # something said before in the server
+# SAID_BEFORE_USER_COOLDOWN="7200"  # seconds before the same person can
+#                                   # trigger it again
+# SAID_BEFORE_GUILD_COOLDOWN="900"  # seconds between triggers per server
+# SAID_BEFORE_SIMILARITY="0.90"     # embedding similarity for a repeat
+# SAID_BEFORE_OVERLAP="0.7"         # share of words both messages share
+# SAID_BEFORE_INFO_PERCENTILE="60"  # only messages more informative than
+#                                   # this percentile of the server's
+#                                   # messages qualify (filters "ok", "lol")
+# DISPLAY_TIMEZONE="Europe/Istanbul" # time zone for dates, hours and
+#                                   # periods in insight commands
 ```
 
 ### Running locally
@@ -106,6 +123,8 @@ Run `/import \<channel\>` to import messages from a channel.
 The more messages you have, the better the results are. Avoid importing gibberish from e.g. #bot-commands channels.  
 Regardless of that the bot will try to filter out unparsable messages like links or messages that seem like bot commands.
 
+After that, new messages in imported channels are stored as they are posted (`LIVE_INGEST`), edits are applied and deleted messages are excluded (kept in the database but never used). After downtime the bot imports what it missed in each channel automatically.
+
 ## Using the bot
 
 ### Impersonate Users
@@ -115,7 +134,7 @@ The query parameter is optional and can be a word that the generated message sho
 
 ### Reply to Messages
 
-`/impersonate-reply <user> [message] [query]` works like `/impersonate`, but sends the generated message as a reply. The message parameter takes a message link or ID from the current channel and defaults to the newest message. Since Discord webhooks cannot send real replies, the impersonated message carries a small quote of the target message with a jump link instead.
+`/impersonate-reply <user> [message] [query]` works like `/impersonate`, but sends the generated message as a reply. The message parameter takes a message link or ID from the current channel and defaults to the newest message. When the semantic features are set up, the reply is generated from the user's messages closest in meaning to the target message and seeded with its distinctive words, so it answers on topic (falling back to the user's full chain when there is too little material). Since Discord webhooks cannot send real replies, the impersonated message carries a small quote of the target message with a jump link instead.
 
 ### Hive Mind
 You can also use `/hive [query]` where the bot impersonates the whole discord server as if it was a single person.
@@ -145,9 +164,26 @@ Run `/embed` (bot owner only) to embed all imported messages. Texts are batched 
 - `/soulmate <user>` — finds the users whose overall writing style is most similar to the given user's.
 - `/altdetector [threshold]` — lists user pairs whose writing styles match above the threshold (default 90%) — a hint for alt accounts, not proof.
 - `/topics [channel] [days]` — clusters a sample of the server's messages and shows what the server (or one channel, optionally only the last N days) talks about, with an example message per topic.
-- `/stats <user> [topic]` — profile card for a user: message and duplicate counts, their top topics, style distinctiveness, closest style match and signature phrases. With a topic it shows how much the user talks about it compared to the server average, plus their closest real message on it. Falls back to plain phrase statistics when the semantic features are not set up.
+- `/stats <user> [topic]` — an image card for a user: message count and rank, an archetype from their strongest habits, peak hour, reply speed and streak; signature words and phrases, catchphrases, recent words and language mix; embedding topics with their momentum, their most characteristic message, style twin, distinctiveness and topic range. With a topic it shows how much the user talks about it compared to the server average, plus their closest real message on it.
+
+### Games and insights
+
+- `/guess` — shows a real message; everyone has 30 seconds to pick its author from four buttons (decoys are the people with the most similar writing style). `/guess-leaderboard` shows the top players.
+- `/wrapped [user] [period]` — a recap: message count and rank, active days and longest streak, peak hours and days, top channels and topics, signature words and phrases, most repeated message, style twin and first message, with an activity chart. Without a user it recaps the whole server (top talkers, busiest day, words of the period). Defaults to this year.
+- `/activity <user> [period]` — an image card of when a user talks: volume over time split into eras, a weekday × hour heatmap with an hourly profile, conversation habits (reply speed, openers and closers, sessions, burstiness, who they talk with most) and a 24-hour clock of their day against the server's. Defaults to all time.
+- `/trend <topic> [user] [period]` — how much the server talks about a topic over time, as a share of messages, plus who talks about it most (and how much more than average), with a chart of the server and the top people (or the chosen user).
+- `/trends [user] [period]` — the main topics of a period and whether each is rising, fading or steady, with a chart of their shares over time. Defaults to the last 12 months.
+- `/compare <first> <second> [period]` — two people side by side: activity, peak hours, words per message, distinctive words, style similarity, topic overlap, active-hours overlap and their most alike pair of messages, with an hourly activity chart.
+- `/similar <message or text> [user] [channel]` — messages that mean the same as a given message (link or ID) or text.
+- `/on-this-day [date] [user]` — messages from this calendar day in earlier years.
+- **Said before** — not a command: when someone posts something that was already said in the server, the bot reacts with ♻️ and replies with how many times and a few earlier examples. Generic messages are filtered automatically (by how informative their words are in this server), and per-person and per-server cooldowns keep it rare.
+
+Periods accept: `2024`, `2024-03`, `march 2024` (also Turkish month names), `q1 2024`, `today`, `this week/month/year`, `last week/month/year`, `7d`, `last 30 days`, `past 6 months`, `since 2023-06`, `before 2023`, and ranges like `2023..2024` or `jan 2024 to mar 2024`. Turkish phrasings work too: `bu yıl`, `geçen ay`, `son 30 gün`, `tüm zamanlar`, `2023'ten beri`, `2024'e kadar`.
+
+### Language
+
+- `/language <English|Türkçe>` — owner only (same rule as `/import`). Sets the language of everything the bot writes on this server: replies, notices, embeds and the generated images, including number and date formats. English is the default. Command names and descriptions stay in English.
 
 ## Todo:
 
-- Periodic auto importing of messages
 - Randomly reply as random user (to questions?)

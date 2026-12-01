@@ -18,7 +18,8 @@ import asyncpg
 import discord
 import numpy as np
 
-from .. import _native, embeds
+from .. import _native, embeds, i18n
+from ..i18n import Strings
 from ..markov import generator
 from ..mirror import STATE_UNPROCESSED, content_hash
 from ..util import try_message
@@ -29,8 +30,37 @@ if TYPE_CHECKING:
     from ..bot import MarkovBot
 
 BACKFILL_BATCH_SIZE = 4096
+# Live ingestion triggers many tiny passes; log and persist style
+# centroids to Postgres only for big passes or once per interval (the
+# local centroids used by commands are always current).
+QUIET_PASS_ROWS = 500
+CENTROID_PERSIST_ROWS = 1000
+CENTROID_PERSIST_INTERVAL = 3600.0
 BACKFILL_MAX_RETRIES = 8
 PROGRESS_EDIT_BATCHES = 5
+
+T = Strings({
+    "already_running": (
+        "An embedding backfill is already running.",
+        "Zaten devam eden bir gömme işlemi var.",
+    ),
+    "model_failed": (
+        "The embedding model could not be loaded; check the logs.",
+        "Gömme modeli yüklenemedi; loglara bak.",
+    ),
+    "starting": ("Starting embedding backfill.", "Mesajlar gömülmeye başlanıyor."),
+    "progress_title": ("Embedding...", "Gömülüyor..."),
+    "progress": (
+        "Embedded: {embedded}\nSkipped: {skipped}\nDuplicates: {duplicates}",
+        "Gömülen: {embedded}\nAtlanan: {skipped}\nTekrar: {duplicates}",
+    ),
+    "done": (
+        "Done: Embedded {embedded} messages ({skipped} skipped,"
+        " {duplicates} duplicates, {total} embedded in total)",
+        "Tamamlandı: {embedded} mesaj gömüldü ({skipped} atlandı,"
+        " {duplicates} tekrar, toplam {total} gömülü mesaj)",
+    ),
+})
 
 TRANSIENT_ERRORS = (
     TimeoutError,
@@ -64,13 +94,11 @@ def has_unprocessed(bot: "MarkovBot") -> bool:
 async def run_backfill(
     bot: "MarkovBot", ctx: "discord.ApplicationContext | None" = None
 ) -> None:
+    lang = i18n.of(bot, ctx) if ctx else i18n.DEFAULT
     if bot.semantic_backfill_running:
         if ctx:
             await try_message(
-                ctx.followup.send(
-                    "An embedding backfill is already running.",
-                    ephemeral=True,
-                ),
+                ctx.followup.send(T(lang, "already_running"), ephemeral=True),
                 "send 'already embedding' notice",
             )
         return
@@ -81,7 +109,7 @@ async def run_backfill(
         print("/embed: local mirror still seeding, backfill deferred.")
         if ctx:
             await try_message(
-                ctx.followup.send(bot.semantic.warming_up_notice(), ephemeral=True),
+                ctx.followup.send(bot.semantic.warming_up_notice(lang), ephemeral=True),
                 "send 'mirror seeding' notice",
             )
         return
@@ -110,7 +138,9 @@ async def _prepare_batch(bot: "MarkovBot", after_id: int):
 
     def select():
         pending = np.flatnonzero(
-            (snap.state == STATE_UNPROCESSED) & (snap.message_id > after_id)
+            (snap.state == STATE_UNPROCESSED)
+            & (snap.message_id > after_id)
+            & ~snap.deleted
         )
         if len(pending) == 0:
             return None
@@ -182,6 +212,7 @@ async def _run_backfill(
     bot: "MarkovBot", ctx: "discord.ApplicationContext | None"
 ) -> None:
     store = bot.semantic
+    lang = i18n.of(bot, ctx) if ctx else i18n.DEFAULT
     embedder = get_embedder(bot.config)
     if not await embedder.available():
         print(
@@ -189,10 +220,8 @@ async def _run_backfill(
             " (missing dependencies or bad EMBEDDING_MODEL)."
         )
         if ctx:
-            failure = embeds.error()
-            failure.description = (
-                "The embedding model could not be loaded; check the logs."
-            )
+            failure = embeds.error(lang=lang)
+            failure.description = T(lang, "model_failed")
             await try_message(
                 ctx.followup.send(embed=failure), "send embed failure notice"
             )
@@ -202,8 +231,8 @@ async def _run_backfill(
     status_message: discord.Message | None = None
     if ctx:
         base_embedded, base_skipped, base_duplicates = await store.counts()
-        notice = embeds.info()
-        notice.description = "Starting embedding backfill."
+        notice = embeds.info(lang=lang)
+        notice.description = T(lang, "starting")
         await try_message(
             ctx.followup.send(embed=notice), "send embed notice"
         )
@@ -281,16 +310,19 @@ async def _run_backfill(
         retries = 0
 
         rate = (embedded + skipped) / max(time.monotonic() - started, 0.001)
-        print(
-            f"/embed: embedded {embedded}, skipped {skipped},"
-            f" duplicates {duplicates} ({rate:.0f} msg/s)"
-        )
+        if ctx or embedded + skipped >= QUIET_PASS_ROWS:
+            print(
+                f"/embed: embedded {embedded}, skipped {skipped},"
+                f" duplicates {duplicates} ({rate:.0f} msg/s)"
+            )
         if ctx and batches % PROGRESS_EDIT_BATCHES == 0:
-            progress = embeds.info("Embedding...")
-            progress.description = (
-                f"Embedded: {base_embedded + embedded}\n"
-                f"Skipped: {base_skipped + skipped}\n"
-                f"Duplicates: {base_duplicates + duplicates}"
+            progress = embeds.info(T(lang, "progress_title"), lang=lang)
+            progress.description = T(
+                lang,
+                "progress",
+                embedded=i18n.num(lang, base_embedded + embedded),
+                skipped=i18n.num(lang, base_skipped + skipped),
+                duplicates=i18n.num(lang, base_duplicates + duplicates),
             )
             if status_message is not None:
                 await try_message(
@@ -302,7 +334,24 @@ async def _run_backfill(
                     ctx.edit(embed=progress), "update embed progress"
                 )
 
+    now = time.monotonic()
+    persisted = getattr(bot, "centroids_persisted_at", {})
+    bot.centroids_persisted_at = persisted
+    pending = getattr(bot, "centroid_pending_rows", {})
+    bot.centroid_pending_rows = pending
+    for guild_id in guild_ids:
+        pending[guild_id] = pending.get(guild_id, 0) + embedded
+    guild_ids = {
+        guild_id
+        for guild_id in guild_ids
+        if ctx is not None
+        or pending.get(guild_id, 0) >= CENTROID_PERSIST_ROWS
+        or now - persisted.get(guild_id, 0.0) >= CENTROID_PERSIST_INTERVAL
+    }
     if guild_ids:
+        for guild_id in guild_ids:
+            persisted[guild_id] = now
+            pending[guild_id] = 0
         # refresh_centroids is an idempotent upsert, so retrying the
         # whole guild loop after a transient error is safe.
         for attempt in range(1, BACKFILL_MAX_RETRIES + 1):
@@ -330,19 +379,24 @@ async def _run_backfill(
                 await asyncio.sleep(delay)
         generator.invalidate_cache()
 
+    generator.invalidate_cache()
     total = (
         f" ({base_embedded + embedded} embedded in total)" if ctx else ""
     )
-    print(
-        f"/embed: done, embedded {embedded}, skipped {skipped},"
-        f" duplicates {duplicates}{total}"
-    )
+    if ctx or embedded + skipped >= QUIET_PASS_ROWS:
+        print(
+            f"/embed: done, embedded {embedded}, skipped {skipped},"
+            f" duplicates {duplicates}{total}"
+        )
     if ctx:
-        done = embeds.success()
-        done.description = (
-            f"Done: Embedded {embedded} messages"
-            f" ({skipped} skipped, {duplicates} duplicates,"
-            f" {base_embedded + embedded} embedded in total)"
+        done = embeds.success(lang=lang)
+        done.description = T(
+            lang,
+            "done",
+            embedded=i18n.num(lang, embedded),
+            skipped=i18n.num(lang, skipped),
+            duplicates=i18n.num(lang, duplicates),
+            total=i18n.num(lang, base_embedded + embedded),
         )
         # The interaction webhook is likely expired by now; prefer the
         # channel and fall back to the followup.

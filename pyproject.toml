@@ -20,6 +20,7 @@ dependencies = [
     "pgvector>=0.3.6",
     "numpy>=1.26",
     "scikit-learn>=1.4",
+    "matplotlib>=3.8",
 ]
 
 [dependency-groups]

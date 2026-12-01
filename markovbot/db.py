@@ -29,6 +29,20 @@ MIGRATIONS = (
     "ALTER SEQUENCE messages_seq_seq OWNED BY messages.seq",
     "CREATE INDEX IF NOT EXISTS messages_seq_index"
     " ON messages (seq) WHERE seq IS NOT NULL",
+    # Soft delete for messages deleted on Discord (constant default, so
+    # no table rewrite); rows are kept but excluded everywhere.
+    "ALTER TABLE messages ADD COLUMN IF NOT EXISTS deleted boolean"
+    " NOT NULL DEFAULT false",
+    "CREATE TABLE IF NOT EXISTS guess_scores ("
+    " guild_id numeric NOT NULL,"
+    " user_id numeric NOT NULL,"
+    " correct integer NOT NULL DEFAULT 0,"
+    " played integer NOT NULL DEFAULT 0,"
+    " PRIMARY KEY (guild_id, user_id))",
+    # Per-server settings, set with /language.
+    "CREATE TABLE IF NOT EXISTS guild_settings ("
+    " guild_id numeric NOT NULL PRIMARY KEY,"
+    " language text NOT NULL DEFAULT 'en')",
 )
 
 SEMANTIC_MIGRATIONS = (
@@ -103,6 +117,65 @@ class Database:
         statements = MIGRATIONS + (SEMANTIC_MIGRATIONS if semantic else ())
         pool = await self.pool()
         await pool.execute(";\n".join(statements))
+
+    async def update_content(self, message_id: int, content: str) -> None:
+        pool = await self.pool()
+        await pool.execute(
+            "UPDATE messages SET content = $2 WHERE message_id = $1",
+            message_id,
+            content,
+        )
+
+    async def mark_deleted(self, message_ids: list[int]) -> None:
+        pool = await self.pool()
+        await pool.execute(
+            "UPDATE messages SET deleted = true"
+            " WHERE message_id = ANY($1::numeric[])",
+            message_ids,
+        )
+
+    async def record_guesses(
+        self, guild_id: int, results: list[tuple[int, bool]]
+    ) -> None:
+        """Results: (user_id, correct) for one /guess round."""
+        if not results:
+            return
+        pool = await self.pool()
+        await pool.executemany(
+            "INSERT INTO guess_scores (guild_id, user_id, correct, played)"
+            " VALUES ($1, $2, $3, 1)"
+            " ON CONFLICT (guild_id, user_id) DO UPDATE SET"
+            " correct = guess_scores.correct + excluded.correct,"
+            " played = guess_scores.played + 1",
+            [(guild_id, user_id, int(correct)) for user_id, correct in results],
+        )
+
+    async def guess_leaderboard(
+        self, guild_id: int, limit: int = 10
+    ) -> list[tuple[int, int, int]]:
+        pool = await self.pool()
+        rows = await pool.fetch(
+            "SELECT user_id::int8 AS user_id, correct, played"
+            " FROM guess_scores WHERE guild_id = $1"
+            " ORDER BY correct DESC, played ASC LIMIT $2",
+            guild_id,
+            limit,
+        )
+        return [(row["user_id"], row["correct"], row["played"]) for row in rows]
+
+    async def guild_languages(self) -> dict[int, str]:
+        pool = await self.pool()
+        rows = await pool.fetch("SELECT guild_id::int8 AS guild_id, language FROM guild_settings")
+        return {row["guild_id"]: row["language"] for row in rows}
+
+    async def set_guild_language(self, guild_id: int, language: str) -> None:
+        pool = await self.pool()
+        await pool.execute(
+            "INSERT INTO guild_settings (guild_id, language) VALUES ($1, $2)"
+            " ON CONFLICT (guild_id) DO UPDATE SET language = excluded.language",
+            guild_id,
+            language,
+        )
 
     async def close(self) -> None:
         if self._pool is not None:

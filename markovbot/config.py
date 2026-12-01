@@ -65,6 +65,24 @@ def _env_float(name: str, default: float) -> float:
         raise SystemExit(f"{name} must be a number.")
 
 
+def _env_choice(name: str, default: str, choices: tuple[str, ...]) -> str:
+    value = os.environ.get(name, "").strip().lower() or default
+    if value not in choices:
+        raise SystemExit(f"{name} must be one of: {', '.join(choices)}.")
+    return value
+
+
+def _env_timezone(name: str, default: str) -> str:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    value = os.environ.get(name, "").strip() or default
+    try:
+        ZoneInfo(value)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise SystemExit(f"{name} must be an IANA time zone like Europe/Istanbul.")
+    return value
+
+
 @dataclass(frozen=True)
 class Config:
     token: str
@@ -85,6 +103,14 @@ class Config:
     duplicate_similarity: float = 0.97
     mirror_dir: str = "~/.cache/markovbot"
     mirror_sync_interval: float = 300.0
+    live_ingest: str = "imported"  # imported | all | off
+    said_before: bool = True
+    said_before_user_cooldown: float = 7200.0
+    said_before_guild_cooldown: float = 900.0
+    said_before_similarity: float = 0.90
+    said_before_overlap: float = 0.7
+    said_before_info_percentile: float = 60.0
+    display_timezone: str = "Europe/Istanbul"  # GMT+3, no DST
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -140,4 +166,12 @@ class Config:
             mirror_dir=os.environ.get("MIRROR_DIR", "").strip()
             or "~/.cache/markovbot",
             mirror_sync_interval=_env_float("MIRROR_SYNC_INTERVAL", 300.0),
+            live_ingest=_env_choice("LIVE_INGEST", "imported", ("imported", "all", "off")),
+            said_before=_env_bool("SAID_BEFORE", True),
+            said_before_user_cooldown=_env_float("SAID_BEFORE_USER_COOLDOWN", 7200.0),
+            said_before_guild_cooldown=_env_float("SAID_BEFORE_GUILD_COOLDOWN", 900.0),
+            said_before_similarity=_env_float("SAID_BEFORE_SIMILARITY", 0.90),
+            said_before_overlap=_env_float("SAID_BEFORE_OVERLAP", 0.7),
+            said_before_info_percentile=_env_float("SAID_BEFORE_INFO_PERCENTILE", 60.0),
+            display_timezone=_env_timezone("DISPLAY_TIMEZONE", "Europe/Istanbul"),
         )

@@ -11,8 +11,9 @@ from typing import TYPE_CHECKING
 import aiohttp
 import discord
 
-from . import embeds
-from .markov import generator 
+from . import embeds, i18n
+from .i18n import Strings
+from .markov import generator
 from .semantic import backfill as semantic_backfill
 from .util import try_message
 
@@ -24,6 +25,26 @@ IMPORT_MAX_RETRIES = 30
 
 IMPORT_PAGE_SIZE = 100
 IMPORT_PAGE_INTERVAL = 1.05
+
+T = Strings({
+    "already_running": (
+        "An import for this channel is already running.",
+        "Bu kanal için zaten bir içe aktarma sürüyor.",
+    ),
+    "continuing": (
+        "Continuing to import after message #{id}",
+        "İçe aktarma #{id} numaralı mesajın ardından devam ediyor.",
+    ),
+    "starting": ("Starting initial import.", "İlk içe aktarma başlıyor."),
+    "progress_title": ("Importing...", "İçe aktarılıyor..."),
+    "progress": ("Imported messages: {count}", "İçe aktarılan mesaj sayısı: {count}"),
+    "paused_title": ("Import paused", "İçe aktarma duraklatıldı"),
+    "paused": (
+        "Connection unstable after {count} imported messages. The import resumes automatically.",
+        "{count} mesaj içe aktarıldıktan sonra bağlantı kararsızlaştı. İçe aktarma kendiliğinden devam edecek.",
+    ),
+    "done": ("Done: Imported {count} messages", "Tamamlandı: {count} mesaj içe aktarıldı"),
+})
 
 TRANSIENT_ERRORS = (
     TimeoutError,
@@ -38,15 +59,19 @@ async def run_import(
     channel: discord.TextChannel,
     user_id: int | None = None,
     ctx: discord.ApplicationContext | None = None,
+    after_id: int | None = None,
+    quiet: bool = False,
 ) -> None:
     """Import a channel's history. ``ctx`` is present only when started
-    interactively; resumed imports report to the logs alone."""
+    interactively; resumed imports report to the logs alone.
+    ``after_id`` starts after that message instead of the newest stored
+    one (gap fill after downtime, while live ingestion already stores
+    newer messages); ``quiet`` logs only when something was imported."""
     if channel.id in bot.active_imports:
         if ctx:
             await try_message(
                 ctx.followup.send(
-                    "An import for this channel is already running.",
-                    ephemeral=True,
+                    T(i18n.of(bot, ctx), "already_running"), ephemeral=True
                 ),
                 "send 'already importing' notice",
             )
@@ -54,7 +79,7 @@ async def run_import(
 
     bot.active_imports.add(channel.id)
     try:
-        await _run_import(bot, channel, user_id, ctx)
+        await _run_import(bot, channel, user_id, ctx, after_id, quiet)
     except TRANSIENT_ERRORS:
         raise
     except Exception:
@@ -73,26 +98,32 @@ async def _run_import(
     channel: discord.TextChannel,
     user_id: int | None,
     ctx: discord.ApplicationContext | None,
+    after_id: int | None = None,
+    quiet: bool = False,
 ) -> None:
-    latest_message_id = await bot.db.latest_message_id(channel.id, user_id)
-    count = await bot.db.message_count(channel.id, user_id)
+    if after_id is not None:
+        latest_message_id, count = after_id, 0
+    else:
+        latest_message_id = await bot.db.latest_message_id(channel.id, user_id)
+        count = await bot.db.message_count(channel.id, user_id)
+    imported = 0
 
     if bot.import_state_ok:
         await bot.db.add_pending_import(channel.id, user_id)
 
-    notice = embeds.info()
+    lang = i18n.language(bot, channel.guild)
+    notice = embeds.info(lang=lang)
     if latest_message_id is not None:
-        notice.description = (
-            f"Continuing to import after message #{latest_message_id}"
-        )
+        notice.description = T(lang, "continuing", id=latest_message_id)
     else:
         latest_message_id = channel.id
-        notice.description = "Starting initial import."
+        notice.description = T(lang, "starting")
 
-    print(
-        f"/import: #{channel.name}: starting after message"
-        f" {latest_message_id} ({count} already in database)"
-    )
+    if not quiet:
+        print(
+            f"/import: #{channel.name}: starting after message"
+            f" {latest_message_id} ({count} already in database)"
+        )
     if ctx:
         await try_message(
             ctx.followup.send(embed=notice), "send import notice"
@@ -101,18 +132,18 @@ async def _run_import(
     batch: list[tuple] = []
 
     async def flush() -> None:
-        nonlocal batch, count
+        nonlocal batch, count, imported
         if not batch:
             return
         await bot.db.insert_messages(batch)
         await bot.mirror.loaded.wait()
-        await bot.mirror.add_messages(batch)
+        imported += await bot.mirror.add_messages(batch)
         count += len(batch)
         batch = []
         print(f"/import: #{channel.name}: imported messages: {count}")
         if ctx:
-            progress = embeds.info("Importing...")
-            progress.description = f"Imported messages: {count}"
+            progress = embeds.info(T(lang, "progress_title"), lang=lang)
+            progress.description = T(lang, "progress", count=i18n.num(lang, count))
             await try_message(
                 ctx.edit(embed=progress), "update import progress"
             )
@@ -169,10 +200,9 @@ async def _run_import(
                     " resumes automatically once the connection recovers."
                 )
                 if ctx:
-                    paused = embeds.error("Import paused")
-                    paused.description = (
-                        f"Connection unstable after {count} imported"
-                        " messages. The import resumes automatically."
+                    paused = embeds.error(T(lang, "paused_title"), lang=lang)
+                    paused.description = T(
+                        lang, "paused", count=i18n.num(lang, count)
                     )
                     await try_message(
                         ctx.followup.send(embed=paused),
@@ -200,10 +230,14 @@ async def _run_import(
     if bot.import_state_ok:
         await bot.db.remove_pending_import(channel.id)
 
-    print(f"/import: #{channel.name}: done, {count} messages in database")
+    if not quiet or imported:
+        print(
+            f"/import: #{channel.name}: done, {imported} new messages"
+            + (f", {count} in database" if after_id is None else "")
+        )
     if ctx:
-        done = embeds.success()
-        done.description = f"Done: Imported {count} messages"
+        done = embeds.success(lang=lang)
+        done.description = T(lang, "done", count=i18n.num(lang, count))
         await try_message(
             ctx.followup.send(embed=done), "send import completion notice"
         )

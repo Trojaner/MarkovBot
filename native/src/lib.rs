@@ -50,6 +50,49 @@ impl PyCorpus {
         py.detach(|| self.inner.add(&contents))
     }
 
+    /// Re-tokenize rows with edited contents; returns usable flags.
+    fn replace(&self, py: Python<'_>, rows: Vec<u32>, contents: Vec<String>) -> PyResult<Vec<bool>> {
+        py.detach(|| self.inner.replace(&rows, &contents))
+            .map_err(PyValueError::new_err)
+    }
+
+    /// Token count per row.
+    fn row_lengths(&self, py: Python<'_>, rows: Vec<u32>) -> Vec<u32> {
+        py.detach(|| self.inner.row_lengths(&rows))
+    }
+
+    /// (word ids, number of rows containing the word) over the rows, for
+    /// canonical casefolded words.
+    fn word_frequencies(&self, py: Python<'_>, rows: Vec<u32>) -> (Vec<u32>, Vec<u32>) {
+        py.detach(|| self.inner.word_frequencies(&rows))
+    }
+
+    /// Distinct canonical word ids of a text (unknown words get ids
+    /// outside the vocabulary range).
+    fn canonical_ids(&self, text: &str) -> Vec<u32> {
+        self.inner.canonical_ids(text)
+    }
+
+    /// Distinct canonical word ids for each row.
+    fn row_canonical_ids(&self, py: Python<'_>, rows: Vec<u32>) -> Vec<Vec<u32>> {
+        py.detach(|| self.inner.row_canonical_ids(&rows))
+    }
+
+    /// Per row: whether any word starts with one of the prefixes.
+    fn rows_matching_prefixes(
+        &self,
+        py: Python<'_>,
+        rows: Vec<u32>,
+        prefixes: Vec<String>,
+    ) -> Vec<bool> {
+        py.detach(|| self.inner.rows_matching_prefixes(&rows, &prefixes))
+    }
+
+    /// Strings for word ids.
+    fn words(&self, ids: Vec<u32>) -> Vec<String> {
+        self.inner.words(&ids)
+    }
+
     #[pyo3(signature = (rows, min_order=2, max_order=4, novelty=0.15))]
     fn build_chain(
         &self,

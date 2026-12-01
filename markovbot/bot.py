@@ -4,11 +4,15 @@ import aiohttp
 import discord
 
 from . import importer, semantic
+from .games import GuessCog
+from .insights.commands import InsightsCog
+from .live import LiveCog
 from .markov.commands import MarkovCog
 from .config import Config
 from .db import Database
 from .mirror import Mirror
 from .semantic import backfill as semantic_backfill
+from .semantic import userstats
 from .semantic.embedder import get_embedder
 from .semantic.store import SemanticStore
 
@@ -57,7 +61,12 @@ class MarkovBot(discord.Bot):
         self.import_state_ok = False
         self.semantic_backfill_running = False
         self.semantic_backfill_pending = False
+        self.languages: dict[int, str] = {}  # guild id -> output language
         self.add_cog(MarkovCog(self))
+        self.live = LiveCog(self)
+        self.add_cog(self.live)
+        self.add_cog(GuessCog(self))
+        self.add_cog(InsightsCog(self))
         semantic.setup(self)
 
     async def _start_storage(self) -> None:
@@ -65,11 +74,19 @@ class MarkovBot(discord.Bot):
         local copy, then keep it synced in the background."""
         await self.semantic.ensure_schema()
         await self.db.migrate(semantic=self.semantic.available)
+        try:
+            self.languages = await self.db.guild_languages()
+        except Exception as exc:  # keep English rather than not starting
+            print(f"Could not load server languages: {exc!r}")
         self.mirror.semantic = self.semantic.available
         await self.mirror.start()
+        # Synchronously after loading, before buffered live messages can
+        # reach the mirror: the gap fill starts from what was stored.
+        self.live.start_gap_fill()
         asyncio.create_task(
             self.mirror.run_sync_loop(self.config.mirror_sync_interval)
         )
+        asyncio.create_task(userstats.warm_profiles(self))
         if self.config.semantic_auto_embed and self.semantic.available:
             asyncio.create_task(self._auto_embed_loop())
 
@@ -78,6 +95,9 @@ class MarkovBot(discord.Bot):
         if not self._storage_started:
             self._storage_started = True
             await self._start_storage()
+        else:
+            await self.live.flush()
+            self.live.start_gap_fill()
         if self.latency == self.latency:  # not NaN once a heartbeat was acked
             print(f"Gateway latency: {self.latency * 1000:.0f} ms")
 

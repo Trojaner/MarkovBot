@@ -107,6 +107,7 @@ class _Columns:
         ("state", np.int8),
         ("duplicate", np.bool_),
         ("usable", np.bool_),
+        ("deleted", np.bool_),
     )
 
     def __init__(self) -> None:
@@ -140,6 +141,7 @@ class Snapshot:
     state: np.ndarray
     duplicate: np.ndarray
     usable: np.ndarray
+    deleted: np.ndarray
     embeddings: np.ndarray
 
 
@@ -164,6 +166,7 @@ class Mirror:
         self.version = 0  # bumped on every change
         self.embedding_version = 0  # bumped when embeddings change
         self.semantic = True  # mirror message_embeddings too
+        self.channels: set[tuple[int, int]] = set()  # (guild, channel)
 
     # ----------------------------------------------------------------- setup
 
@@ -176,6 +179,11 @@ class Mirror:
         )
         for statement in _SCHEMA:
             self._sql.execute(statement)
+        columns = {row[1] for row in self._sql.execute("PRAGMA table_info(messages)")}
+        if "deleted" not in columns:
+            self._sql.execute(
+                "ALTER TABLE messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0"
+            )
 
     def _meta_get(self, key: str, default: str | None = None) -> str | None:
         with self._sql_lock:
@@ -224,7 +232,7 @@ class Mirror:
             with self._sql_lock:
                 rows = self._sql.execute(
                     "SELECT idx, message_id, guild_id, user_id, channel_id,"
-                    " time, state, duplicate_of IS NOT NULL, content"
+                    " time, state, duplicate_of IS NOT NULL, content, deleted"
                     " FROM messages WHERE idx > ? ORDER BY idx LIMIT 100000",
                     (last,),
                 ).fetchall()
@@ -241,7 +249,8 @@ class Mirror:
 
     def _append_rows(self, rows: Sequence[tuple]) -> None:
         """Append (idx, message_id, guild, user, channel, time, state,
-        duplicate, content) rows; idx must continue the sequence."""
+        duplicate, content[, deleted]) rows; idx must continue the
+        sequence."""
         cols = self._cols
         start = cols.size
         if rows[0][0] != start:
@@ -263,7 +272,10 @@ class Mirror:
         cols.state[block] = [row[6] for row in rows]
         cols.duplicate[block] = [bool(row[7]) for row in rows]
         cols.usable[block] = usable
+        cols.deleted[block] = [bool(row[9]) if len(row) > 9 else False for row in rows]
         cols.size = start + count
+        for row in rows:
+            self.channels.add((row[2], row[4]))
         self._order = None
         self.version += 1
 
@@ -298,6 +310,7 @@ class Mirror:
             state=cols.state[:n],
             duplicate=cols.duplicate[:n],
             usable=cols.usable[:n],
+            deleted=cols.deleted[:n],
             embeddings=self._emb,
         )
 
@@ -382,13 +395,17 @@ class Mirror:
         return len(records)
 
     def _insert_records(self, records: list[tuple]) -> None:
+        """Records: (idx, message_id, guild, user, channel, time, state,
+        duplicate_of, content[, deleted])."""
+        records = [r if len(r) > 9 else (*r, False) for r in records]
         with self._sql_lock:
             self._sql.execute("BEGIN")
             try:
                 self._sql.executemany(
                     "INSERT INTO messages (idx, message_id, guild_id,"
                     " user_id, channel_id, time, state, duplicate_of,"
-                    " content) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " content, deleted)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     records,
                 )
                 self._sql.execute("COMMIT")
@@ -397,7 +414,7 @@ class Mirror:
                 raise
         self._append_rows(
             [
-                (r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7] is not None, r[8])
+                (r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7] is not None, r[8], r[9])
                 for r in records
             ]
         )
@@ -453,6 +470,50 @@ class Mirror:
         self.version += 1
         self.embedding_version += 1
 
+    async def update_content(self, message_id: int, content: str) -> bool:
+        """Apply a message edit: new content, re-tokenized, and queued for
+        re-embedding. False if the message is not mirrored."""
+        async with self._write_lock:
+            return await asyncio.to_thread(self._update_content, message_id, content)
+
+    def _update_content(self, message_id: int, content: str) -> bool:
+        idx = int(self.indices_of([message_id])[0])
+        if idx < 0:
+            return False
+        with self._sql_lock:
+            self._sql.execute(
+                "UPDATE messages SET content = ?, state = 0, duplicate_of = NULL,"
+                " content_hash = NULL WHERE idx = ?",
+                (content, idx),
+            )
+        (usable,) = self.corpus.replace([idx], [content])
+        cols = self._cols
+        cols.usable[idx] = usable
+        cols.state[idx] = STATE_UNPROCESSED
+        cols.duplicate[idx] = False
+        self.version += 1
+        self.embedding_version += 1
+        return True
+
+    async def mark_deleted(self, message_ids: Iterable[int]) -> int:
+        """Soft-delete: the rows stay but are excluded everywhere."""
+        async with self._write_lock:
+            return await asyncio.to_thread(self._mark_deleted, list(message_ids))
+
+    def _mark_deleted(self, message_ids: list[int]) -> int:
+        indices = [int(i) for i in self.indices_of(message_ids) if i >= 0]
+        if not indices:
+            return 0
+        with self._sql_lock:
+            self._sql.executemany(
+                "UPDATE messages SET deleted = 1 WHERE idx = ?",
+                [(i,) for i in indices],
+            )
+        self._cols.deleted[np.asarray(indices, dtype=np.int64)] = True
+        self.version += 1
+        self.embedding_version += 1
+        return len(indices)
+
     # ------------------------------------------------------- dedup support
 
     def hash_targets(
@@ -507,7 +568,7 @@ class Mirror:
                 " guild_id::int8 AS guild_id, user_id::int8 AS user_id,"
                 " channel_id::int8 AS channel_id,"
                 " (extract(epoch FROM time) * 1000000)::int8 AS micros,"
-                " content FROM messages"
+                " content, deleted FROM messages"
                 " WHERE message_id > $1::numeric"
                 " ORDER BY message_id LIMIT $2",
                 cursor,
@@ -545,6 +606,7 @@ class Mirror:
                     STATE_UNPROCESSED,
                     None,
                     row["content"],
+                    bool(row["deleted"]),
                 )
             )
         if records:
@@ -575,7 +637,7 @@ class Mirror:
                     " guild_id::int8 AS guild_id, user_id::int8 AS user_id,"
                     " channel_id::int8 AS channel_id,"
                     " (extract(epoch FROM time) * 1000000)::int8 AS micros,"
-                    " content FROM messages"
+                    " content, deleted FROM messages"
                     " WHERE message_id = ANY($1::numeric[])"
                     " ORDER BY message_id",
                     missing,

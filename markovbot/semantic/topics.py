@@ -6,12 +6,14 @@ from __future__ import annotations
 import asyncio
 import re
 from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
 import discord
 
-from .. import embeds
+from .. import embeds, i18n
+from ..i18n import Strings
 from ..markov import generator
 from ..util import ephemeral_notice, is_blocked, safe_defer, try_message
 
@@ -29,17 +31,61 @@ EXAMPLE_MAX_CHARS = 90
 
 _word = re.compile(r"\w+")
 
+T = Strings({
+    "server_only": ("Cannot run command here.", "Bu komut burada çalışmaz."),
+    "semantic_unavailable": (
+        "Semantic features are not set up on this server's database"
+        " — ask the bot owner to run /embed.",
+        "Anlamsal özellikler bu sunucunun veritabanında kurulu değil"
+        " — bot sahibinden /embed çalıştırmasını iste.",
+    ),
+    "not_enough": (
+        "Not enough embedded messages yet (need at least {min}).",
+        "Henüz yeterince gömülmüş mesaj yok (en az {min} gerekiyor).",
+    ),
+    "deps_missing": (
+        "Semantic model dependencies are not installed"
+        " — ask the bot owner to install them.",
+        "Anlamsal model bağımlılıkları kurulu değil"
+        " — bot sahibinden kurmasını iste.",
+    ),
+    "no_keywords": ("(no keywords)", "(anahtar kelime yok)"),
+    "title": ("Topics", "Konular"),
+    "field": (
+        "{share} · {count} messages\n_{snippet}_",
+        "{share} · {count} mesaj\n_{snippet}_",
+    ),
+    "footer": (
+        "Sampled {sample} of {total} embedded messages",
+        "{total} gömülmüş mesajdan {sample} tanesi örneklendi",
+    ),
+})
 
-def _cluster(
-    contents: list[str], matrix: "np.ndarray", stopwords: frozenset[str]
-) -> list[tuple[str, int, str]]:
-    """Cluster messages by embedding; returns (label, size, example) per
-    cluster, largest first. Runs in a thread."""
+
+@dataclass
+class Topic:
+    label: str
+    size: int
+    example: str
+    center: "np.ndarray"
+
+
+def cluster_topics(
+    contents: list[str],
+    matrix: "np.ndarray",
+    stopwords: frozenset[str],
+    k: int | None = None,
+    lang: str = "en",
+) -> list[Topic]:
+    """Cluster messages by embedding and label each cluster with its most
+    distinctive keywords; largest first. Runs in a thread. ``lang`` only
+    affects the placeholder label of a cluster without keywords."""
     import numpy as np
     from sklearn.cluster import MiniBatchKMeans
 
     matrix = np.asarray(matrix, dtype=np.float32)
-    k = min(10, max(4, round((len(contents) / 100) ** 0.5)))
+    if k is None:
+        k = min(10, max(4, round((len(contents) / 100) ** 0.5)))
     kmeans = MiniBatchKMeans(
         n_clusters=k, n_init="auto", random_state=42, batch_size=2048
     )
@@ -49,7 +95,9 @@ def _cluster(
         [
             token
             for token in _word.findall(content.lower())
-            if len(token) >= MIN_TOKEN_LENGTH and token not in stopwords
+            if len(token) >= MIN_TOKEN_LENGTH
+            and token not in stopwords
+            and not token.isdigit()  # ids inside mentions
         ]
         for content in contents
     ]
@@ -57,7 +105,7 @@ def _cluster(
     for tokens in tokenized:
         corpus_counts.update(tokens)
 
-    clusters: list[tuple[str, int, str]] = []
+    topics: list[Topic] = []
     for cluster in range(k):
         indices = np.flatnonzero(labels == cluster)
         if indices.size == 0:
@@ -75,15 +123,28 @@ def _cluster(
             * (counts[token] / corpus_counts[token]),
             reverse=True,
         )[:LABEL_TOKENS]
-        label = " · ".join(top) or "(no keywords)"
+        label = " · ".join(top) or T(lang, "no_keywords")
 
         center = kmeans.cluster_centers_[cluster]
         distances = np.linalg.norm(matrix[indices] - center, axis=1)
         example = contents[int(indices[int(np.argmin(distances))])]
-        clusters.append((label, int(indices.size), example))
+        topics.append(Topic(label, int(indices.size), example, center))
 
-    clusters.sort(key=lambda item: item[1], reverse=True)
-    return clusters
+    topics.sort(key=lambda topic: topic.size, reverse=True)
+    return topics
+
+
+def _cluster(
+    contents: list[str],
+    matrix: "np.ndarray",
+    stopwords: frozenset[str],
+    lang: str = "en",
+) -> list[tuple[str, int, str]]:
+    """(label, size, example) per cluster, largest first."""
+    return [
+        (topic.label, topic.size, topic.example)
+        for topic in cluster_topics(contents, matrix, stopwords, lang=lang)
+    ]
 
 
 class TopicsCog(discord.Cog):
@@ -121,17 +182,14 @@ class TopicsCog(discord.Cog):
             await try_message(ctx.delete(), "delete deferred reply")
             return
 
+        lang = i18n.of(self.bot, ctx)
         guild = ctx.guild
         if guild is None:
-            await ephemeral_notice(ctx, "Cannot run command here.")
+            await ephemeral_notice(ctx, T(lang, "server_only"))
             return
 
         if not self.bot.semantic.available:
-            await ephemeral_notice(
-                ctx,
-                "Semantic features are not set up on this server's"
-                " database — ask the bot owner to run /embed.",
-            )
+            await ephemeral_notice(ctx, T(lang, "semantic_unavailable"))
             return
 
         since = None
@@ -141,7 +199,7 @@ class TopicsCog(discord.Cog):
             ) - timedelta(days=days)
 
         if not self.bot.semantic.ready:
-            await ephemeral_notice(ctx, self.bot.semantic.warming_up_notice())
+            await ephemeral_notice(ctx, self.bot.semantic.warming_up_notice(lang))
             return
 
         contents, matrix = await self.bot.semantic.sample_embeddings(
@@ -152,9 +210,7 @@ class TopicsCog(discord.Cog):
         )
         if len(contents) < MIN_SAMPLE_SIZE:
             await ephemeral_notice(
-                ctx,
-                "Not enough embedded messages yet (need at least"
-                f" {MIN_SAMPLE_SIZE}).",
+                ctx, T(lang, "not_enough", min=i18n.num(lang, MIN_SAMPLE_SIZE))
             )
             return
 
@@ -170,20 +226,16 @@ class TopicsCog(discord.Cog):
         )
         try:
             clusters = await asyncio.to_thread(
-                _cluster, contents, matrix, stopwords
+                _cluster, contents, matrix, stopwords, lang
             )
         except ImportError as exc:
             print(f"/topics: clustering dependencies missing: {exc}")
-            await ephemeral_notice(
-                ctx,
-                "Semantic model dependencies are not installed —"
-                " ask the bot owner to install them.",
-            )
+            await ephemeral_notice(ctx, T(lang, "deps_missing"))
             return
 
         total_embedded = await self.bot.semantic.embedded_count(guild.id)
 
-        embed = embeds.info("Topics")
+        embed = embeds.info(T(lang, "title"), lang=lang)
         for label, count, example in clusters[:MAX_CLUSTER_FIELDS]:
             share = count / len(contents)
             snippet = discord.utils.escape_markdown(
@@ -191,11 +243,21 @@ class TopicsCog(discord.Cog):
             )
             embed.add_field(
                 name=label[:256],
-                value=f"{share:.0%} · {count} messages\n_{snippet}_",
+                value=T(
+                    lang,
+                    "field",
+                    share=i18n.pct(lang, share),
+                    count=i18n.num(lang, count),
+                    snippet=snippet,
+                ),
                 inline=False,
             )
         embed.set_footer(
-            text=f"Sampled {len(contents)} of {total_embedded}"
-            " embedded messages"
+            text=T(
+                lang,
+                "footer",
+                sample=i18n.num(lang, len(contents)),
+                total=i18n.num(lang, total_embedded),
+            )
         )
         await try_message(ctx.edit(embed=embed), "send topics overview")

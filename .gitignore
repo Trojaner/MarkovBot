@@ -22,3 +22,6 @@ logs
 native/target/
 markovbot/*.so
 markovbot/*.pyd
+
+# Sample renders of the image commands
+previews/

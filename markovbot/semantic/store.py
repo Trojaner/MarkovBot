@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Sequence
 import asyncpg
 import numpy as np
 
+from ..i18n import Strings
 from ..mirror import (
     SCAN_CHUNK_ROWS,
     STATE_EMBEDDED,
@@ -32,6 +33,21 @@ if TYPE_CHECKING:
     from ..mirror import Mirror
 
 MIN_STYLE_MESSAGES = 30
+
+T = Strings({
+    "warming_up": (
+        "The local semantic index is still being built — try again in a few minutes.",
+        "Yerel anlamsal dizin hâlâ hazırlanıyor — birkaç dakika sonra tekrar dene.",
+    ),
+    "warming_up_progress": (
+        "The local semantic index is still being built ({progress})"
+        " — try again in a few minutes.",
+        "Yerel anlamsal dizin hâlâ hazırlanıyor ({progress})"
+        " — birkaç dakika sonra tekrar dene.",
+    ),
+    "stage_messages": ("messages", "mesajlar"),
+    "stage_embeddings": ("embeddings", "vektörler"),
+})
 
 _STAGING_SQL = (
     "BEGIN;"
@@ -55,7 +71,10 @@ _INSERT_SQL = (
     " channel_id, embedding, content_hash, skipped, duplicate_of)"
     " SELECT message_id, guild_id, user_id, channel_id, embedding,"
     " content_hash, skipped, duplicate_of FROM embed_staging"
-    " ON CONFLICT (message_id) DO NOTHING;"
+    " ON CONFLICT (message_id) DO UPDATE SET"
+    " embedding = excluded.embedding, content_hash = excluded.content_hash,"
+    " skipped = excluded.skipped, duplicate_of = excluded.duplicate_of,"
+    " embedded_at = now();"
     " COMMIT"
 )
 
@@ -132,13 +151,16 @@ class SemanticStore:
         """Semantic reads need the embeddings mirrored locally."""
         return self.available and self._mirror.embeddings_ready.is_set()
 
-    def warming_up_notice(self) -> str:
+    def warming_up_notice(self, lang: str = "en") -> str:
         progress = self._mirror.progress
-        return (
-            "The local semantic index is still being built"
-            + (f" ({progress})" if progress else "")
-            + " — try again in a few minutes."
-        )
+        if progress:
+            # The mirror reports "<stage> <done>/<total>".
+            stage, _, counts = progress.partition(" ")
+            key = f"stage_{stage}"
+            if key in T.table:
+                progress = f"{T(lang, key)} {counts}".strip()
+            return T(lang, "warming_up_progress", progress=progress)
+        return T(lang, "warming_up")
 
     async def ensure_schema(self, verbose: bool = True) -> bool:
         """pgvector must be usable; the tables themselves are created by
@@ -174,6 +196,7 @@ class SemanticStore:
             (snap.guild_id == guild_id)
             & (snap.state == STATE_EMBEDDED)
             & ~snap.duplicate
+            & ~snap.deleted
         )
         if user_id is not None:
             mask &= snap.user_id == user_id
@@ -278,7 +301,9 @@ class SemanticStore:
 
     async def counts(self, guild_id: int | None = None) -> tuple[int, int, int]:
         snap = self._mirror.snapshot()
-        mask = slice(None) if guild_id is None else snap.guild_id == guild_id
+        mask = ~snap.deleted
+        if guild_id is not None:
+            mask &= snap.guild_id == guild_id
         state = snap.state[mask]
         return (
             int((state == STATE_EMBEDDED).sum()),
@@ -288,12 +313,18 @@ class SemanticStore:
 
     async def embedded_count(self, guild_id: int) -> int:
         snap = self._mirror.snapshot()
-        return int(((snap.guild_id == guild_id) & (snap.state == STATE_EMBEDDED)).sum())
+        return int(
+            (
+                (snap.guild_id == guild_id)
+                & (snap.state == STATE_EMBEDDED)
+                & ~snap.deleted
+            ).sum()
+        )
 
     async def user_counts(self, guild_id: int, user_id: int) -> tuple[int, int, int]:
         """(imported messages, embedded, duplicates) for one user."""
         snap = self._mirror.snapshot()
-        mask = (snap.guild_id == guild_id) & (snap.user_id == user_id)
+        mask = (snap.guild_id == guild_id) & (snap.user_id == user_id) & ~snap.deleted
         return (
             int(mask.sum()),
             int((snap.state[mask] == STATE_EMBEDDED).sum()),

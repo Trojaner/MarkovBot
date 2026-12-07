@@ -1,0 +1,5 @@
+# Copy to api.toml (not committed) to turn the ingestion API on.
+[api]
+key = "replace with a long random string, e.g. python -c 'import secrets; print(secrets.token_urlsafe(36))'"
+host = "0.0.0.0"
+port = 8787

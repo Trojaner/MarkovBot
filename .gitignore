@@ -25,3 +25,6 @@ markovbot/*.pyd
 
 # Sample renders of the image commands
 previews/
+
+# Ingestion API settings, including its key
+api.toml

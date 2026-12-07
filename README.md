@@ -125,6 +125,16 @@ Regardless of that the bot will try to filter out unparsable messages like links
 
 After that, new messages in imported channels are stored as they are posted (`LIVE_INGEST`), edits are applied and deleted messages are excluded (kept in the database but never used). After downtime the bot imports what it missed in each channel automatically.
 
+### Ingestion API
+
+Messages collected outside the bot (for example by a client-side importer for channels the bot cannot see) can be sent to a small HTTP API. It writes to the same tables and mirror as `/import`. Copy `api.example.toml` to `api.toml` (not committed) and set a long random key; without the file the API stays off. The Docker image includes `api.toml` when it exists and docker-compose publishes port 8787.
+
+Every route except the health check needs `Authorization: Bearer <key>`:
+
+- `GET /api/health`: `{"ok": true}`.
+- `GET /api/channels/<channel id>`: `{"channel_id", "count", "latest_message_id"}`, what is already stored, so an importer can resume.
+- `POST /api/messages`: `{"messages": [{"id", "guild_id", "channel_id", "author_id", "content", "timestamp"}], "complete": false}`. IDs are snowflake strings, `timestamp` is ISO 8601 and there are at most 500 messages per request. Messages already stored are skipped. It returns `{"received", "inserted"}`. Send `"complete": true` with the last batch to start embedding the new messages.
+
 ## Using the bot
 
 ### Impersonate Users

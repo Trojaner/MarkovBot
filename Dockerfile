@@ -27,4 +27,9 @@ RUN pip install /wheels/*.whl && rm -rf /wheels
 # or the bot re-downloads everything from Postgres.
 VOLUME /data
 
+# Ingestion API settings (api.toml is not committed). The bracket makes the
+# copy optional: without the file the API stays off.
+COPY api.example.toml api.tom[l] /etc/markovbot/
+EXPOSE 8787
+
 CMD ["python", "-m", "markovbot"]

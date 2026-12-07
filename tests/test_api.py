@@ -23,6 +23,13 @@ class FakeDb:
     async def message_count(self, channel_id, user_id=None):
         return sum(1 for row in self.rows if row[3] == channel_id)
 
+    async def top_authors(self, channel_id, limit):
+        counts = {}
+        for row in self.rows:
+            if row[3] == channel_id:
+                counts[row[2]] = counts.get(row[2], 0) + 1
+        return sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:limit]
+
 
 class FakeMirror:
     def __init__(self):
@@ -88,6 +95,21 @@ def test_ingest_stores_rows_once_and_reports_channel_state():
         assert bot.db.rows[0] == (1, 10, 30, 20, "hello 1", datetime(2024, 5, 1, 12, 0))
         state = await (await client.get("/api/channels/20", headers=AUTH)).json()
         assert state == {"channel_id": "20", "count": 4, "latest_message_id": "2"}
+    run(test)
+
+
+def test_authors_lists_top_authors_with_the_channel_count():
+    async def test(client, bot):
+        body = {"messages": [message(1), message(2, author_id="31"), message(3, author_id="31")]}
+        await client.post("/api/messages", json=body, headers=AUTH)
+        response = await client.get("/api/channels/20/authors?limit=1", headers=AUTH)
+        assert await response.json() == {
+            "channel_id": "20", "count": 3, "authors": [{"user_id": "31", "count": 2}],
+        }
+        for limit in ("0", "26", "x"):
+            response = await client.get(f"/api/channels/20/authors?limit={limit}", headers=AUTH)
+            assert response.status == 400
+        assert (await client.get("/api/channels/20/authors")).status == 401
     run(test)
 
 

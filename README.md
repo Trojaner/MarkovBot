@@ -133,6 +133,7 @@ Every route except the health check needs `Authorization: Bearer <key>`:
 
 - `GET /api/health`: `{"ok": true}`.
 - `GET /api/channels/<channel id>`: `{"channel_id", "count", "latest_message_id"}`, what is already stored, so an importer can resume.
+- `GET /api/channels/<channel id>/authors?limit=10`: `{"channel_id", "count", "authors": [{"user_id", "count"}]}`, the stored message count and the authors with the most stored messages (limit 1-25).
 - `POST /api/messages`: `{"messages": [{"id", "guild_id", "channel_id", "author_id", "content", "timestamp"}], "complete": false}`. IDs are snowflake strings, `timestamp` is ISO 8601 and there are at most 500 messages per request. Messages already stored are skipped. It returns `{"received", "inserted"}`. Send `"complete": true` with the last batch to start embedding the new messages.
 
 ## Using the bot

@@ -220,6 +220,20 @@ class Database:
             channel_id,
         )
 
+    async def top_authors(
+        self, channel_id: int, limit: int
+    ) -> list[tuple[int, int]]:
+        """The channel's authors with the most stored messages, most first."""
+        pool = await self.pool()
+        rows = await pool.fetch(
+            "SELECT user_id, count(*) AS messages FROM messages"
+            " WHERE channel_id = $1 AND user_id IS NOT NULL"
+            " GROUP BY user_id ORDER BY messages DESC, user_id LIMIT $2",
+            channel_id,
+            limit,
+        )
+        return [(int(row["user_id"]), int(row["messages"])) for row in rows]
+
     async def ensure_import_state_table(self, verbose: bool = True) -> bool:
         """Make the pending_imports table usable; False if the role cannot."""
         pool = await self.pool()

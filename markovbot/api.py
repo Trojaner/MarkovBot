@@ -34,6 +34,7 @@ CONFIG_PATHS = ("api.toml", "/etc/markovbot/api.toml")
 MAX_MESSAGES_PER_REQUEST = 500
 MAX_CONTENT_LENGTH = 5000
 MAX_BODY_BYTES = 8 * 1024 * 1024
+MAX_AUTHORS = 25
 MIN_KEY_LENGTH = 24
 
 BOT_KEY = web.AppKey("bot", Any)
@@ -157,6 +158,31 @@ async def _channel(request: web.Request) -> web.Response:
     })
 
 
+async def _authors(request: web.Request) -> web.Response:
+    """The channel's stored message count and its top authors, so an
+    importer can show what earlier imports and the bot collected."""
+    bot: MarkovBot = request.app[BOT_KEY]
+    try:
+        channel_id = _snowflake(request.match_info["channel_id"], "channel_id")
+    except BadRequest as error:
+        return web.json_response({"error": str(error)}, status=400)
+    limit = request.query.get("limit", "10")
+    if not limit.isdigit() or not 1 <= int(limit) <= MAX_AUTHORS:
+        return web.json_response(
+            {"error": f"limit must be 1-{MAX_AUTHORS}"}, status=400
+        )
+    count = await bot.db.message_count(channel_id, None)
+    authors = await bot.db.top_authors(channel_id, int(limit))
+    return web.json_response({
+        "channel_id": str(channel_id),
+        "count": count,
+        "authors": [
+            {"user_id": str(user_id), "count": messages}
+            for user_id, messages in authors
+        ],
+    })
+
+
 async def _ingest(request: web.Request) -> web.Response:
     bot: MarkovBot = request.app[BOT_KEY]
     try:
@@ -192,6 +218,7 @@ def create_app(bot: "MarkovBot", key: str) -> web.Application:
     app[API_KEY] = key
     app.router.add_get("/api/health", _health)
     app.router.add_get("/api/channels/{channel_id}", _channel)
+    app.router.add_get("/api/channels/{channel_id}/authors", _authors)
     app.router.add_post("/api/messages", _ingest)
     return app
 

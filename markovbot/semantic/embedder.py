@@ -8,7 +8,14 @@ sorted by token length and packed so that rows x padded length stays
 under ``EMBEDDING_TOKEN_BUDGET``. Chat messages are mostly a dozen
 tokens with rare 512-token pastes; a fixed row count pads a whole batch
 to its longest member, which on MPS made the caching allocator grow to
-tens of gigabytes and wasted most of the compute on padding."""
+tens of gigabytes and wasted most of the compute on padding.
+
+Every batch is then padded to a bucketed shape: the sequence length up
+to a power of two (at least ``MIN_BUCKET_LENGTH``, at most the model's
+limit) and the row count up to a power of two. PyTorch's MPS backend
+compiles and keeps an MPSGraph for every distinct input shape and never
+frees them; with free-form shapes a long-running bot accumulated about
+11,000 compiled graphs and roughly 9 GB of memory."""
 
 from __future__ import annotations
 
@@ -22,6 +29,22 @@ if TYPE_CHECKING:
     from ..config import Config
 
 EMBEDDING_DIMENSIONS = 384
+MIN_BUCKET_LENGTH = 16
+
+
+def _next_power_of_two(n: int) -> int:
+    return 1 << max(n - 1, 0).bit_length()
+
+
+def bucket_length(tokens: int, max_length: int) -> int:
+    """Padded sequence length for a batch whose longest row has ``tokens``."""
+    return min(max(_next_power_of_two(tokens), MIN_BUCKET_LENGTH), max_length)
+
+
+def bucket_rows(rows: int, cap: int) -> int:
+    """Padded row count for a batch of ``rows`` (never above ``cap``,
+    which must be at least ``rows``)."""
+    return min(_next_power_of_two(rows), cap)
 
 
 class Embedder:
@@ -107,15 +130,6 @@ class Embedder:
     def _encode_sync(self, model, inputs: list[str]) -> "np.ndarray":
         import numpy as np
 
-        if len(inputs) == 1:
-            return model.encode(
-                inputs,
-                batch_size=1,
-                normalize_embeddings=True,
-                convert_to_numpy=True,
-                show_progress_bar=False,
-            )
-
         max_length = model.max_seq_length or 512
         lengths = np.fromiter(
             (
@@ -141,17 +155,28 @@ class Embedder:
             while (
                 end < len(order)
                 and end - start < max_rows
-                and (end - start + 1) * lengths[order[end]] <= budget
+                and (end - start + 1)
+                * bucket_length(int(lengths[order[end]]), max_length)
+                <= budget
             ):
                 end += 1
             rows = order[start:end]
+            length = bucket_length(int(lengths[rows[-1]]), max_length)
+            row_cap = max(len(rows), min(max_rows, budget // length))
+            padded_rows = bucket_rows(len(rows), row_cap)
+            batch = [inputs[i] for i in rows]
+            # Filler rows repeat a real input; their outputs are dropped.
+            batch += [batch[0]] * (padded_rows - len(rows))
             out[rows] = model.encode(
-                [inputs[i] for i in rows],
-                batch_size=len(rows),
+                batch,
+                batch_size=padded_rows,
                 normalize_embeddings=True,
                 convert_to_numpy=True,
                 show_progress_bar=False,
-            )
+                processing_kwargs={
+                    "text": {"padding": "max_length", "max_length": length}
+                },
+            )[: len(rows)]
             start = end
         return out
 

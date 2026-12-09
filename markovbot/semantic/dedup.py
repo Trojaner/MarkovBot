@@ -22,6 +22,9 @@ if TYPE_CHECKING:
 
 # Upper bound on one similarity tile (candidates x batch), in floats.
 TILE_ELEMENTS = 1 << 25
+# Upper bound on candidate rows per tile (1 << 18 rows of float32 x 384
+# is 384 MiB).
+MAX_CHUNK_ROWS = 1 << 18
 
 
 def _near_targets(
@@ -36,31 +39,54 @@ def _near_targets(
     import torch
 
     n = len(batch)
-    best_sim = torch.full((n,), -float("inf"), device=device)
-    best_idx = torch.full((n,), -1, dtype=torch.int64, device=device)
     if len(candidates) == 0:
-        return best_sim.cpu().numpy(), best_idx.cpu().numpy()
+        return np.full(n, -np.inf, dtype=np.float32), np.full(n, -1, dtype=np.int64)
 
-    queries = torch.from_numpy(batch).to(device)
+    # Pad to fixed shapes (queries to a power of two, every candidate
+    # chunk to the full tile) so the MPS backend reuses a handful of
+    # compiled graphs instead of building one per batch size. Padded
+    # queries get the lowest id and padded candidates the highest, so
+    # the id mask hides every pair that involves padding.
+    padded_n = 1 << max(n - 1, 0).bit_length()
+    chunk_rows = min(
+        max(1024, TILE_ELEMENTS // padded_n),
+        MAX_CHUNK_ROWS,
+        max(1024, 1 << (len(candidates) - 1).bit_length()),
+    )
+    dim = batch.shape[1]
+    lowest, highest = np.iinfo(np.int64).min, np.iinfo(np.int64).max
+
+    query_np = np.zeros((padded_n, dim), dtype=np.float32)
+    query_np[:n] = batch
+    ids_np = np.full(padded_n, lowest, dtype=np.int64)
+    ids_np[:n] = batch_ids
+    queries = torch.from_numpy(query_np).to(device)
     queries = queries / queries.norm(dim=1, keepdim=True).clamp_min(1e-12)
-    row_ids = torch.from_numpy(batch_ids).to(device)
-    chunk_rows = max(1024, TILE_ELEMENTS // max(n, 1))
+    row_ids = torch.from_numpy(ids_np).to(device)
+    best_sim = torch.full((padded_n,), -float("inf"), device=device)
+    best_idx = torch.full((padded_n,), -1, dtype=torch.int64, device=device)
+
     cand_ids_all = snap.message_id[candidates]
     for start in range(0, len(candidates), chunk_rows):
         chunk = candidates[start : start + chunk_rows]
-        vectors = torch.from_numpy(
-            np.asarray(snap.embeddings[chunk], dtype=np.float32)
-        ).to(device)
+        k = len(chunk)
+        vector_np = np.zeros((chunk_rows, dim), dtype=np.float32)
+        vector_np[:k] = snap.embeddings[chunk]
+        cand_np = np.full(chunk_rows, highest, dtype=np.int64)
+        cand_np[:k] = cand_ids_all[start : start + k]
+        chunk_np = np.full(chunk_rows, -1, dtype=np.int64)
+        chunk_np[:k] = chunk
+        vectors = torch.from_numpy(vector_np).to(device)
         vectors = vectors / vectors.norm(dim=1, keepdim=True).clamp_min(1e-12)
-        sims = vectors @ queries.T  # (chunk, n)
-        cand_ids = torch.from_numpy(cand_ids_all[start : start + chunk_rows]).to(device)
+        sims = vectors @ queries.T  # (chunk_rows, padded_n)
+        cand_ids = torch.from_numpy(cand_np).to(device)
         sims = sims.masked_fill(cand_ids[:, None] >= row_ids[None, :], -float("inf"))
         values, positions = sims.max(dim=0)
         better = values > best_sim
         best_sim = torch.where(better, values, best_sim)
-        chunk_idx = torch.from_numpy(chunk).to(device)
+        chunk_idx = torch.from_numpy(chunk_np).to(device)
         best_idx = torch.where(better, chunk_idx[positions], best_idx)
-    return best_sim.cpu().numpy(), best_idx.cpu().numpy()
+    return best_sim[:n].cpu().numpy(), best_idx[:n].cpu().numpy()
 
 
 def find_duplicates(

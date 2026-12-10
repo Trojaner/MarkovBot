@@ -1,6 +1,6 @@
 """Insight commands over the local mirror: /wrapped, /activity, /trend,
 /trends, /compare, /similar and /on-this-day. Heavy work runs in worker threads;
-charts are PNG attachments, with the exact numbers in the embed text."""
+each answers with a typographic card (poster.py) that includes its chart."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import asyncio
 import io
 import re
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 import discord
 import numpy as np
 
-from .. import embeds, i18n
+from .. import i18n
 from ..games import display_name
 from ..i18n import Strings
 from ..markov.generator import (
@@ -28,9 +28,9 @@ from ..markov.generator import (
 )
 from ..semantic.embedder import get_embedder
 from ..semantic.topics import cluster_topics
-from ..util import ephemeral_notice, is_blocked, safe_defer, snippet, try_message
+from ..util import ephemeral_notice, is_blocked, safe_defer, try_message
 from . import activity as activity_card
-from . import charts
+from . import charts, poster
 from .data import (
     MICROS_PER_DAY,
     MICROS_PER_HOUR,
@@ -46,6 +46,7 @@ from .data import (
     similarities,
 )
 from .periods import Period, PeriodError, parse_period
+from .theme import FALL, MUTED, RISE
 
 if TYPE_CHECKING:
     from ..bot import MarkovBot
@@ -87,7 +88,6 @@ T = Strings({
     ),
     "no_such_day": ("That day does not exist.", "Böyle bir gün yok."),
     # shared bits
-    "jump": ("Jump", "Mesaja git"),
     "steady": ("→ steady", "→ sabit"),
     "server": ("Server", "Sunucu"),
     "quarter": ("Q{q} {year}", "Ç{q} {year}"),
@@ -104,29 +104,6 @@ T = Strings({
     "per_title_month": ("Messages per month", "Aylık mesaj sayısı"),
     "per_title_quarter": ("Messages per quarter", "Çeyreklik mesaj sayısı"),
     # /wrapped
-    "wrapped_title": ("{who} · Wrapped {label}", "{who} · Özet: {label}"),
-    "wrapped_user_count": (
-        "**{count}** messages · #{rank} of {members} people ({share} of the server)",
-        "**{count}** mesaj · {members} kişi arasında {rank}. sırada (sunucudaki mesajların {share} kadarı)",
-    ),
-    "wrapped_user_days": (
-        "Active on **{days}** days · longest streak **{streak}** days",
-        "**{days}** gün aktif · en uzun seri **{streak}** gün",
-    ),
-    "wrapped_words": ("About {words} words per message", "Mesaj başına ortalama {words} kelime"),
-    "wrapped_server_count": (
-        "**{count}** messages from **{members}** people",
-        "**{members}** kişiden **{count}** mesaj",
-    ),
-    "wrapped_server_days": (
-        "Active on **{days}** days · busiest: {day} ({count} messages)",
-        "**{days}** gün aktif · en yoğun gün: {day} ({count} mesaj)",
-    ),
-    "wrapped_peak": (
-        "Peak hour {start}–{end} · favorite day {weekday}",
-        "En yoğun saat {start}–{end} · favori gün {weekday}",
-    ),
-    "wrapped_busiest": ("Busiest {unit}: {label} ({count})", "En yoğun {unit}: {label} ({count})"),
     "top_talkers": ("Top talkers", "En çok yazanlar"),
     "top_channels": ("Top channels", "En aktif kanallar"),
     "top_topics": ("Top topics", "Öne çıkan konular"),
@@ -142,21 +119,9 @@ T = Strings({
         "Share of messages on the topic, {per} · {label}",
         "Konuyla ilgili mesajların payı, {per} · {label}",
     ),
-    "trend_title": ("Trend: {topic}", "Trend: {topic}"),
-    "trend_on": (
-        "**{on}** of {total} messages on topic ({share})",
-        "{total} mesajdan **{on}** tanesi konuyla ilgili ({share})",
-    ),
-    "trend_peak": ("Peak: {label} ({share})", "Zirve: {label} ({share})"),
-    "trend_change": ("Recent vs before: {arrow}", "Son dönem, öncesine göre: {arrow}"),
     "who_talks": ("Who talks about it", "Kimler bundan bahsediyor"),
-    "who_line": (
-        "<@{user}> — {count} ({share} of their messages, {ratio}× avg)",
-        "<@{user}> — {count} (kendi mesajlarının {share} kadarı, ortalamanın {ratio} katı)",
-    ),
     "most_on_topic": ("Most on-topic message", "Konuya en uygun mesaj"),
     # /trends
-    "trends_title": ("Trends · {who} · {label}", "Trendler · {who} · {label}"),
     "trends_description": (
         "{total} messages, grouped into {count} topics; change compares the latest third of the period with the rest.",
         "{total} mesaj, {count} konuya ayrıldı; değişim, dönemin son üçte birini geri kalanıyla karşılaştırıyor.",
@@ -170,17 +135,6 @@ T = Strings({
         "İlk {count} konu, {per} mesaj payı",
     ),
     # /compare
-    "compare_title": ("{first} vs {second} · {label}", "{first} vs {second} · {label}"),
-    "compare_messages": ("**{count}** messages", "**{count}** mesaj"),
-    "compare_days": ("{days} active days", "{days} aktif gün"),
-    "compare_words": ("{words} words/message", "Mesaj başına {words} kelime"),
-    "compare_hour": ("Peak hour {hour}", "En yoğun saat {hour}"),
-    "compare_channel": ("Mostly in <#{channel}>", "En çok <#{channel}> kanalında"),
-    "compare_says": ("Says: {words}", "Sık kullandıkları: {words}"),
-    "style_similarity": ("Style similarity: **{share}**", "Üslup benzerliği: **{share}**"),
-    "topic_overlap": ("Topic overlap: **{share}**", "Konu örtüşmesi: **{share}**"),
-    "shared_topic": ("Both talk about: {topic}", "İkisinin de konuştuğu konu: {topic}"),
-    "hour_overlap": ("Active-hours overlap: **{share}**", "Aktif saat örtüşmesi: **{share}**"),
     "together": ("Together", "Birlikte"),
     "alike": ("Most alike messages ({share})", "En benzer mesajlar ({share})"),
     "compare_chart_title": ("When they talk", "Ne zaman yazıyorlar"),
@@ -190,13 +144,41 @@ T = Strings({
     ),
     # /similar
     "similar_title": ("Similar messages", "Benzer mesajlar"),
-    "similar_to": ("To: “{text}”", "Aranan: “{text}”"),
     # /on-this-day
-    "otd_title": ("On this day · {label}", "Bu tarihte · {label}"),
     "otd_year": (
         "{year} · {ago} year{s} ago · {count} messages",
         "{year} · {ago} yıl önce · {count} mesaj",
     ),
+    # cards
+    "times_in": ("times in {tz}", "saatler {tz}"),
+    "f_messages": ("messages", "mesaj"),
+    "f_people": ("people", "kişi"),
+    "f_rank_of": ("of {members} people", "{members} kişi arasında"),
+    "f_active_days": ("active days", "aktif gün"),
+    "f_streak": ("day streak", "günlük seri"),
+    "f_busiest_day": ("busiest day · {day}", "en yoğun gün · {day}"),
+    "peak_hour": ("Peak hour", "En yoğun saat"),
+    "favorite_day": ("Favorite day", "Favori gün"),
+    "busiest": ("Busiest {unit}", "En yoğun {unit}"),
+    "words_per_message": ("Words per message", "Mesaj başına kelime"),
+    "server_share": ("Share of the server", "Sunucudaki payı"),
+    "wrapped_kicker": ("Wrapped", "Özet"),
+    "trend_kicker": ("Trend", "Trend"),
+    "f_on_topic": ("of {total} messages on topic", "{total} mesajdan konuyla ilgili"),
+    "f_share": ("share of messages", "mesaj payı"),
+    "f_peak": ("peak · {label}", "zirve · {label}"),
+    "f_recent": ("recent vs before", "son dönem, öncesine göre"),
+    "who_note": ("{share} of their messages · {ratio}× the average", "kendi mesajlarının {share} kadarı · ortalamanın {ratio} katı"),
+    "trends_kicker": ("Trends", "Trendler"),
+    "compare_kicker": ("Compare", "Karşılaştırma"),
+    "compare_heading": ("{first} vs {second}", "{first} vs {second}"),
+    "mostly_in": ("Mostly in", "En çok"),
+    "f_style": ("style similarity", "üslup benzerliği"),
+    "f_topics": ("topic overlap", "konu örtüşmesi"),
+    "f_hours": ("active-hours overlap", "aktif saat örtüşmesi"),
+    "both_talk": ("Both talk about", "İkisinin de konusu"),
+    "closest_messages": ("Closest messages", "En yakın mesajlar"),
+    "otd_kicker": ("On this day", "Bu tarihte"),
 })
 
 
@@ -204,19 +186,10 @@ def period_option(default: str) -> str:
     return f"Date range, e.g. 2024, mar 2024, 30d, since 2023-06, 2023..2024 (default: {default})"
 
 
-SNIPPET = 120
 MIN_TREND_MESSAGES = 300
 TOPIC_SAMPLE = 20000
 PROFILE_SAMPLE = 5000
 PAIR_SAMPLE = 2500
-
-
-def _snippet(text: str, length: int = SNIPPET) -> str:
-    return snippet(text, length)
-
-
-def _jump(guild_id: int, channel_id: int, message_id: int) -> str:
-    return f"https://discord.com/channels/{guild_id}/{channel_id}/{message_id}"
 
 
 def _bucket_label(start: datetime, unit: str, lang: str = "en") -> str:
@@ -242,8 +215,12 @@ def _unit(lang: str, unit: str, kind: str = "unit") -> str:
     return T(lang, f"{kind}_{unit}")
 
 
-def _chart_file(png: bytes, name: str = "chart.png") -> discord.File:
-    return discord.File(io.BytesIO(png), filename=name)
+def _trend_color(change: float) -> str:
+    if change >= 0.25:
+        return RISE
+    if change <= -0.2:
+        return FALL
+    return MUTED
 
 
 def _trend_arrow(change: float, lang: str = "en") -> str:
@@ -282,13 +259,6 @@ def _activity(snap, rows: np.ndarray, period: Period, tz: str) -> Activity:
         buckets=buckets,
         per_bucket=bucket_counts(local, buckets),
     )
-
-
-@dataclass
-class Report:
-    embed: discord.Embed
-    png: bytes | None = None
-    notes: list[str] = field(default_factory=list)
 
 
 class InsightsCog(discord.Cog):
@@ -337,13 +307,6 @@ class InsightsCog(discord.Cog):
         except PeriodError as exc:
             await ephemeral_notice(ctx, T(lang, "period_error", error=exc, help=PERIOD_HELP[lang]))
             return None
-
-    async def _send(self, ctx, report: Report, what: str) -> None:
-        if report.png is not None:
-            report.embed.set_image(url="attachment://chart.png")
-            await try_message(ctx.edit(embed=report.embed, file=_chart_file(report.png)), what)
-        else:
-            await try_message(ctx.edit(embed=report.embed), what)
 
     async def _names(self, guild: discord.Guild, user_ids, lang: str = "en") -> dict[int, str]:
         ids = list(dict.fromkeys(int(u) for u in user_ids))
@@ -440,102 +403,108 @@ class InsightsCog(discord.Cog):
                 highlight=peak,
                 label_every=max(1, len(labels) // 12),
                 lang=lang,
+                scale=poster.CHART_SCALE,
             )
         return result
 
     async def _finish_wrapped(self, ctx, user, period: Period, r: dict, lang: str = "en") -> None:
         act: Activity = r["act"]
+        guild = ctx.guild
         num = lambda n: i18n.num(lang, n)  # noqa: E731
-        who = user.display_name if user else ctx.guild.name
-        embed = embeds.info(T(lang, "wrapped_title", who=who, label=period.label), lang=lang)
         if user:
-            embed.set_thumbnail(url=user.display_avatar.url)
-            lines = [
-                T(lang, "wrapped_user_count", count=num(r["count"]), rank=r["rank"],
-                  members=num(r["members"]), share=i18n.pct(lang, r["share"], 1)),
-                T(lang, "wrapped_user_days", days=num(act.active_days), streak=num(act.streak)),
-                T(lang, "wrapped_words", words=i18n.num(lang, r["words"], 1)),
+            figures = [
+                (num(r["count"]), T(lang, "f_messages")),
+                (f"#{r['rank']}", T(lang, "f_rank_of", members=num(r["members"]))),
+                (num(act.active_days), T(lang, "f_active_days")),
+                (num(act.streak), T(lang, "f_streak")),
             ]
         else:
             day, count = r["busiest_day"]
-            lines = [
-                T(lang, "wrapped_server_count", count=num(r["count"]), members=num(r["members"])),
-                T(lang, "wrapped_server_days", days=num(act.active_days),
-                  day=i18n.fmt_date(lang, day), count=num(count)),
+            figures = [
+                (num(r["count"]), T(lang, "f_messages")),
+                (num(r["members"]), T(lang, "f_people")),
+                (num(act.active_days), T(lang, "f_active_days")),
+                (num(count), T(lang, "f_busiest_day", day=i18n.fmt_date(lang, day))),
             ]
         hour = int(np.argmax(act.hours))
-        lines.append(T(
-            lang, "wrapped_peak",
-            start=f"{hour:02d}:00", end=f"{(hour + 1) % 24:02d}:00",
-            weekday=i18n.weekday_name(lang, int(np.argmax(act.weekdays))),
-        ))
+        facts = [
+            (T(lang, "peak_hour"), f"{hour:02d}:00–{(hour + 1) % 24:02d}:00"),
+            (T(lang, "favorite_day"), i18n.weekday_name(lang, int(np.argmax(act.weekdays)))),
+        ]
         if "peak_bucket" in r:
             start, count = r["peak_bucket"]
             unit = act.buckets.unit
-            lines.append(T(
-                lang, "wrapped_busiest", unit=_unit(lang, unit),
-                label=_long_bucket_label(start, unit, lang) if unit == "month" else _bucket_label(start, unit, lang),
-                count=num(count),
-            ))
-        embed.description = "\n".join(lines)
+            label = _long_bucket_label(start, unit, lang) if unit == "month" else _bucket_label(start, unit, lang)
+            facts.append((T(lang, "busiest", unit=_unit(lang, unit)), f"{label} · {num(count)}"))
+        if user:
+            facts.append((T(lang, "words_per_message"), i18n.num(lang, r["words"], 1)))
+            facts.append((T(lang, "server_share"), i18n.pct(lang, r["share"], 1)))
+        blocks: list = [poster.Figures(figures), poster.Facts("", facts)]
+        if r.get("png"):
+            blocks.append(poster.Chart(r["png"]))
 
-        if not user:
-            embed.add_field(
-                name=T(lang, "top_talkers"),
-                value="\n".join(f"<@{u}> — {num(n)}" for u, n in r["talkers"]),
-                inline=True,
-            )
-        embed.add_field(
-            name=T(lang, "top_channels"),
-            value="\n".join(f"<#{c}> — {num(n)}" for c, n in r["channels"]),
-            inline=True,
-        )
-        if r.get("topics"):
-            embed.add_field(
-                name=T(lang, "top_topics"),
-                value="\n".join(f"{i18n.pct(lang, share)} · {label}" for label, share in r["topics"]),
-                inline=False,
-            )
-        if r.get("distinct"):
-            embed.add_field(
-                name=T(lang, "signature_words" if user else "period_words"),
-                value=", ".join(discord.utils.escape_markdown(w) for w, _ in r["distinct"]),
-                inline=False,
-            )
-        if r.get("phrases"):
-            embed.add_field(
-                name=T(lang, "signature_phrases"),
-                value="\n".join(f"{discord.utils.escape_markdown(p)} — {num(n)}" for p, n in r["phrases"] if p),
-                inline=False,
-            )
-        if r.get("most_said"):
-            embed.add_field(
-                name=T(lang, "said_most"),
-                value="\n".join(f"“{_snippet(t, 60)}” {i18n.times(lang, n)}" for t, n in r["most_said"]),
-                inline=False,
-            )
+        ids = [u for u, _ in r.get("talkers", [])]
+        twin = None
         if user and self.bot.semantic.ready:
-            centroid = await self.bot.semantic.user_centroid(ctx.guild.id, user.id)
+            centroid = await self.bot.semantic.user_centroid(guild.id, user.id)
             if centroid is not None:
-                match = await self.bot.semantic.top_style_matches(
-                    ctx.guild.id, centroid, limit=1, exclude_user_id=user.id
-                )
+                match = await self.bot.semantic.top_style_matches(guild.id, centroid, limit=1, exclude_user_id=user.id)
                 if match:
-                    embed.add_field(
-                        name=T(lang, "style_twin"),
-                        value=f"<@{match[0][0]}> ({i18n.pct(lang, max(match[0][1], 0))})",
-                        inline=True,
-                    )
+                    twin = (int(match[0][0]), max(match[0][1], 0.0))
+                    ids.append(twin[0])
+        found = await poster.people(self.bot, guild, ids, lang)
+        top_channels = max((n for _, n in r["channels"]), default=1)
+        left = [poster.Ranking(T(lang, "top_channels"), [
+            poster.Row(poster.channel_name(guild, c), num(n), n / top_channels) for c, n in r["channels"]
+        ], numbered=False)]
+        right: list = []
+        if r.get("talkers"):
+            top = max(n for _, n in r["talkers"])
+            right.append(poster.Ranking(T(lang, "top_talkers"), [
+                poster.Row(found[u].name, num(n), n / top, person=found[u]) for u, n in r["talkers"]
+            ]))
+        if twin:
+            right.append(poster.Ranking(T(lang, "style_twin"), [
+                poster.Row(found[twin[0]].name, i18n.pct(lang, twin[1]), twin[1], person=found[twin[0]])
+            ], numbered=False))
+        blocks.append(poster.Columns([right, left] if right else [left]))
+        if r.get("topics"):
+            top = max(share for _, share in r["topics"]) or 1
+            blocks.append(poster.Ranking(T(lang, "top_topics"), [
+                poster.Row(label, i18n.pct(lang, share), share / top) for label, share in r["topics"]
+            ]))
+        if r.get("distinct"):
+            blocks.append(poster.Words(T(lang, "signature_words" if user else "period_words"), [w for w, _ in r["distinct"]]))
+        if r.get("phrases"):
+            blocks.append(poster.Ranking(T(lang, "signature_phrases"), [
+                poster.Row(f"“{phrase}”", i18n.times(lang, n)) for phrase, n in r["phrases"] if phrase
+            ], numbered=False))
+        if r.get("most_said"):
+            blocks.append(poster.Quotes(T(lang, "said_most"), [
+                poster.Quote(poster.plain(text, guild, lang)[:160], value=i18n.times(lang, n)) for text, n in r["most_said"]
+            ]))
         if user and r.get("first"):
             idx, content = r["first"]
-            snap = self.bot.mirror.snapshot()
-            url = _jump(ctx.guild.id, int(snap.channel_id[idx]), int(snap.message_id[idx]))
-            embed.add_field(
-                name=T(lang, "first_message"),
-                value=f"“{_snippet(content, 90)}” · [{T(lang, 'jump')}]({url})",
-                inline=False,
-            )
-        await self._send(ctx, Report(embed, r.get("png")), "send wrapped")
+            when = self._when(idx)
+            blocks.append(poster.Quotes(T(lang, "first_message"), [
+                poster.Quote(poster.plain(content, guild, lang)[:240], meta=i18n.fmt_date(lang, when)),
+            ]))
+        card = poster.Poster(
+            "wrapped",
+            f"{T(lang, 'wrapped_kicker')}  ·  {guild.name}",
+            user.display_name if user else guild.name,
+            subtitle=period.label,
+            person=await poster.member_person(user) if user else None,
+            blocks=blocks,
+            footer=T(lang, "times_in", tz=self.tz),
+            lang=lang,
+        )
+        await poster.send(ctx, card, "send wrapped")
+
+    def _when(self, idx: int) -> datetime:
+        """A mirror row's time in the display time zone."""
+        snap = self.bot.mirror.snapshot()
+        return datetime.fromtimestamp(int(snap.time[idx]) / 1_000_000, ZoneInfo(self.tz))
 
     # ----------------------------------------------------------- activity
 
@@ -605,38 +574,58 @@ class InsightsCog(discord.Cog):
             T(lang, "trend_chart_subtitle", per=_unit(lang, result["unit"], "per"), label=span.label),
             percent=True,
             lang=lang,
+            scale=poster.CHART_SCALE,
         )
-        embed = embeds.info(T(lang, "trend_title", topic=topic[:200]), lang=lang)
+        guild = ctx.guild
         total, on = result["total"], result["on"]
-        lines = [T(lang, "trend_on", on=i18n.num(lang, on), total=i18n.num(lang, total),
-                   share=i18n.pct(lang, on / max(total, 1), 2))]
+        figures = [
+            (i18n.num(lang, on), T(lang, "f_on_topic", total=i18n.num(lang, total))),
+            (i18n.pct(lang, on / max(total, 1), 2), T(lang, "f_share")),
+        ]
         if result["peak"]:
             start, share = result["peak"]
-            label = _long_bucket_label(start, result["unit"], lang)
-            lines.append(T(lang, "trend_peak", label=label, share=i18n.pct(lang, share, 1)))
-        lines.append(T(lang, "trend_change", arrow=_trend_arrow(result["change"], lang)))
-        embed.description = "\n".join(lines)
+            figures.append((i18n.pct(lang, share, 1), T(lang, "f_peak", label=_long_bucket_label(start, result["unit"], lang))))
+        figures.append((_trend_arrow(result["change"], lang), T(lang, "f_recent")))
+        blocks: list = [poster.Figures(figures), poster.Chart(png)]
+        example_author = None
+        if result["example"]:
+            snap = self.bot.mirror.snapshot()
+            example_author = int(snap.user_id[result["example"][0]])
+        found = await poster.people(
+            self.bot, guild, [u for u, *_ in result["users"]] + ([example_author] if example_author else []), lang
+        )
         if result["users"]:
             server_share = on / max(total, 1)
-            embed.add_field(
-                name=T(lang, "who_talks"),
-                value="\n".join(
-                    T(lang, "who_line", user=u, count=i18n.num(lang, n), share=i18n.pct(lang, share, 1),
-                      ratio=i18n.num(lang, share / server_share if server_share else 0, 1))
-                    for u, n, share in result["users"]
-                ),
-                inline=False,
-            )
+            top = max(share for _, _, share in result["users"]) or 1
+            blocks.append(poster.Ranking(T(lang, "who_talks"), [
+                poster.Row(
+                    found[u].name,
+                    i18n.num(lang, n),
+                    share / top,
+                    T(lang, "who_note", share=i18n.pct(lang, share, 1),
+                      ratio=i18n.num(lang, share / server_share if server_share else 0, 1)),
+                    found[u],
+                )
+                for u, n, share in result["users"]
+            ]))
         if result["example"]:
             idx, content = result["example"]
-            snap = self.bot.mirror.snapshot()
-            url = _jump(ctx.guild.id, int(snap.channel_id[idx]), int(snap.message_id[idx]))
-            embed.add_field(
-                name=T(lang, "most_on_topic"),
-                value=f"<@{int(snap.user_id[idx])}>: “{_snippet(content)}” · [{T(lang, 'jump')}]({url})",
-                inline=False,
-            )
-        await self._send(ctx, Report(embed, png), "send trend")
+            blocks.append(poster.Quotes(T(lang, "most_on_topic"), [poster.Quote(
+                poster.plain(content, guild, lang)[:280], found[example_author],
+                f"{poster.channel_name(guild, int(self.bot.mirror.snapshot().channel_id[idx]))}  ·  "
+                f"{i18n.fmt_date(lang, self._when(idx))}",
+            )]))
+        card = poster.Poster(
+            "trend",
+            f"{T(lang, 'trend_kicker')}  ·  {guild.name}",
+            topic[:120],
+            title_style="quote",
+            subtitle=" · ".join(part for part in (user.display_name if user else "", span.label) if part),
+            blocks=blocks,
+            footer=T(lang, "times_in", tz=self.tz),
+            lang=lang,
+        )
+        await poster.send(ctx, card, "send trend")
         print(f"{ctx.author.name} runs /trend {topic!r} ({span.label})")
 
     def _trend(self, guild_id: int, topic: str, vector, user_id: int | None, period: Period):
@@ -719,30 +708,6 @@ class InsightsCog(discord.Cog):
             return
         topics, shares, changes, x, series, unit, total = result
         who = user.display_name if user else ctx.guild.name
-        embed = embeds.info(T(lang, "trends_title", who=who, label=span.label), lang=lang)
-        embed.description = T(lang, "trends_description", total=i18n.num(lang, total), count=len(topics))
-        embed.add_field(
-            name=T(lang, "topics"),
-            value="\n".join(
-                f"**{topic.label}** — {i18n.pct(lang, share)} · {_trend_arrow(change, lang)}"
-                for topic, share, change in zip(topics, shares, changes)
-            )[:1024],
-            inline=False,
-        )
-        rising = max(range(len(topics)), key=lambda i: changes[i])
-        fading = min(range(len(topics)), key=lambda i: changes[i])
-        if changes[rising] >= 0.25:
-            embed.add_field(
-                name=T(lang, "rising"),
-                value=f"**{topics[rising].label}**\n“{_snippet(topics[rising].example, 90)}”",
-                inline=True,
-            )
-        if changes[fading] <= -0.2:
-            embed.add_field(
-                name=T(lang, "fading"),
-                value=f"**{topics[fading].label}**\n“{_snippet(topics[fading].example, 90)}”",
-                inline=True,
-            )
         png = await asyncio.to_thread(
             charts.line_chart,
             x,
@@ -751,8 +716,44 @@ class InsightsCog(discord.Cog):
             T(lang, "trends_chart_subtitle", count=len(series), per=_unit(lang, unit, "per")),
             percent=True,
             lang=lang,
+            scale=poster.CHART_SCALE,
         )
-        await self._send(ctx, Report(embed, png), "send trends")
+        top = max(shares) or 1
+        blocks: list = [
+            poster.Ranking(T(lang, "topics"), [
+                poster.Row(
+                    topic.label, i18n.pct(lang, share), share / top,
+                    _trend_arrow(change, lang), value_color=_trend_color(change),
+                )
+                for topic, share, change in zip(topics, shares, changes)
+            ]),
+            poster.Chart(png),
+        ]
+        rising = max(range(len(topics)), key=lambda i: changes[i])
+        fading = min(range(len(topics)), key=lambda i: changes[i])
+        columns = []
+        if changes[rising] >= 0.25:
+            columns.append([poster.Quotes(f"{T(lang, 'rising')} · {topics[rising].label}", [
+                poster.Quote(poster.plain(topics[rising].example, ctx.guild, lang)[:180], value=_trend_arrow(changes[rising], lang)),
+            ], size=22)])
+        if changes[fading] <= -0.2:
+            columns.append([poster.Quotes(f"{T(lang, 'fading')} · {topics[fading].label}", [
+                poster.Quote(poster.plain(topics[fading].example, ctx.guild, lang)[:180], value=_trend_arrow(changes[fading], lang)),
+            ], size=22)])
+        if columns:
+            blocks.append(poster.Columns(columns))
+        blocks.append(poster.Note(T(lang, "trends_description", total=i18n.num(lang, total), count=len(topics))))
+        card = poster.Poster(
+            "trends",
+            f"{T(lang, 'trends_kicker')}  ·  {ctx.guild.name}",
+            who,
+            subtitle=span.label,
+            person=await poster.member_person(user) if user else None,
+            blocks=blocks,
+            footer=T(lang, "times_in", tz=self.tz),
+            lang=lang,
+        )
+        await poster.send(ctx, card, "send trends")
         print(f"{ctx.author.name} runs /trends for {who} ({span.label})")
 
     def _trends(self, guild_id: int, user_id: int | None, period: Period, lang: str = "en"):
@@ -815,48 +816,34 @@ class InsightsCog(discord.Cog):
         if result is None:
             await ephemeral_notice(ctx, T(lang, "both_need", label=span.label))
             return
-        embed = embeds.info(
-            T(lang, "compare_title", first=first.display_name, second=second.display_name, label=span.label),
-            lang=lang,
-        )
-        jump = T(lang, "jump")
-        for member, stats in ((first, result["a"]), (second, result["b"])):
+        guild = ctx.guild
+        a, b = await asyncio.gather(poster.member_person(first), poster.member_person(second))
+        columns = []
+        for person, stats in ((a, result["a"]), (b, result["b"])):
             hour = int(np.argmax(stats["hours"]))
-            value = [
-                T(lang, "compare_messages", count=i18n.num(lang, stats["count"])),
-                T(lang, "compare_days", days=i18n.num(lang, stats["days"])),
-                T(lang, "compare_words", words=i18n.num(lang, stats["words"], 1)),
-                T(lang, "compare_hour", hour=f"{hour:02d}:00"),
-                T(lang, "compare_channel", channel=stats["channel"]),
+            column: list = [
+                poster.Ranking("", [poster.Row(person.name, person=person)], numbered=False),
+                poster.Figures([
+                    (i18n.num(lang, stats["count"]), T(lang, "f_messages")),
+                    (i18n.num(lang, stats["days"]), T(lang, "f_active_days")),
+                ]),
+                poster.Facts("", [
+                    (T(lang, "words_per_message"), i18n.num(lang, stats["words"], 1)),
+                    (T(lang, "peak_hour"), f"{hour:02d}:00"),
+                    (T(lang, "mostly_in"), poster.channel_name(guild, stats["channel"])),
+                ]),
             ]
             if stats["distinct"]:
-                value.append(T(
-                    lang, "compare_says",
-                    words=", ".join(discord.utils.escape_markdown(w) for w, _ in stats["distinct"][:6]),
-                ))
-            embed.add_field(name=member.display_name, value="\n".join(value)[:1024], inline=True)
-        shared = []
+                column.append(poster.Words(T(lang, "signature_words"), [w for w, _ in stats["distinct"][:6]]))
+            columns.append(column)
+        together = []
         if self.bot.semantic.ready:
-            style = await self._style_similarity(ctx.guild.id, first.id, second.id)
+            style = await self._style_similarity(guild.id, first.id, second.id)
             if style is not None:
-                shared.append(T(lang, "style_similarity", share=i18n.pct(lang, max(style, 0))))
+                together.append((i18n.pct(lang, max(style, 0)), T(lang, "f_style")))
         if result.get("topic_overlap") is not None:
-            shared.append(T(lang, "topic_overlap", share=i18n.pct(lang, result["topic_overlap"])))
-            if result.get("shared_topic"):
-                shared.append(T(lang, "shared_topic", topic=result["shared_topic"]))
-        shared.append(T(lang, "hour_overlap", share=i18n.pct(lang, result["hour_overlap"])))
-        embed.add_field(name=T(lang, "together"), value="\n".join(shared), inline=False)
-        if result.get("pair"):
-            (ia, ta), (ib, tb), sim = result["pair"]
-            snap = self.bot.mirror.snapshot()
-            url_a = _jump(ctx.guild.id, int(snap.channel_id[ia]), int(snap.message_id[ia]))
-            url_b = _jump(ctx.guild.id, int(snap.channel_id[ib]), int(snap.message_id[ib]))
-            embed.add_field(
-                name=T(lang, "alike", share=i18n.pct(lang, sim)),
-                value=f"{first.display_name}: “{_snippet(ta, 90)}” · [{jump}]({url_a})\n"
-                f"{second.display_name}: “{_snippet(tb, 90)}” · [{jump}]({url_b})",
-                inline=False,
-            )
+            together.append((i18n.pct(lang, result["topic_overlap"]), T(lang, "f_topics")))
+        together.append((i18n.pct(lang, result["hour_overlap"]), T(lang, "f_hours")))
         png = await asyncio.to_thread(
             charts.line_chart,
             list(range(24)),
@@ -869,8 +856,28 @@ class InsightsCog(discord.Cog):
             percent=True,
             dates=False,
             lang=lang,
+            scale=poster.CHART_SCALE,
         )
-        await self._send(ctx, Report(embed, png), "send compare")
+        blocks: list = [poster.Columns(columns), poster.Figures(together, T(lang, "together"))]
+        if result.get("shared_topic"):
+            blocks.append(poster.Facts("", [(T(lang, "both_talk"), result["shared_topic"])]))
+        blocks.append(poster.Chart(png))
+        if result.get("pair"):
+            (ia, ta), (ib, tb), sim = result["pair"]
+            blocks.append(poster.Quotes(T(lang, "alike", share=i18n.pct(lang, sim)), [
+                poster.Quote(poster.plain(ta, guild, lang)[:200], a, i18n.fmt_date(lang, self._when(ia))),
+                poster.Quote(poster.plain(tb, guild, lang)[:200], b, i18n.fmt_date(lang, self._when(ib))),
+            ]))
+        card = poster.Poster(
+            "compare",
+            f"{T(lang, 'compare_kicker')}  ·  {guild.name}",
+            T(lang, "compare_heading", first=first.display_name, second=second.display_name),
+            subtitle=span.label,
+            blocks=blocks,
+            footer=T(lang, "times_in", tz=self.tz),
+            lang=lang,
+        )
+        await poster.send(ctx, card, "send compare")
         print(f"{ctx.author.name} compares {first.display_name} and {second.display_name} ({span.label})")
 
     async def _style_similarity(self, guild_id: int, a: int, b: int) -> float | None:
@@ -992,17 +999,29 @@ class InsightsCog(discord.Cog):
         if not rows:
             await ephemeral_notice(ctx, T(lang, "no_similar"))
             return
-        embed = embeds.info(T(lang, "similar_title"), lang=lang)
-        lines = [T(lang, "similar_to", text=_snippet(text, 150)), ""]
-        jump = T(lang, "jump")
-        for message_id, channel_id, author, content, when, sim in rows:
-            unix = int(when.replace(tzinfo=timezone.utc).timestamp())
-            lines.append(
-                f"**{i18n.pct(lang, sim)}** <@{author}> <t:{unix}:R>: {_snippet(content)}"
-                f" · [{jump}]({_jump(guild.id, channel_id, message_id)})"
+        found = await poster.people(self.bot, guild, [row[2] for row in rows[:6]], lang)
+        quotes = [
+            poster.Quote(
+                poster.plain(content, guild, lang)[:240],
+                found[author],
+                f"{poster.channel_name(guild, channel_id)}  ·  "
+                f"{i18n.fmt_date(lang, when.replace(tzinfo=timezone.utc))}",
+                i18n.pct(lang, sim),
             )
-        embed.description = "\n".join(lines)[:4096]
-        await try_message(ctx.edit(embed=embed), "send similar messages")
+            for message_id, channel_id, author, content, when, sim in rows[:6]
+        ]
+        card = poster.Poster(
+            "similar",
+            f"{T(lang, 'similar_title')}  ·  {guild.name}",
+            poster.plain(text, guild, lang)[:200],
+            title_style="quote",
+            subtitle=" · ".join(
+                part for part in (user.display_name if user else "", f"#{channel.name}" if channel else "") if part
+            ),
+            blocks=[poster.Quotes(T(lang, "closest_messages"), quotes)],
+            lang=lang,
+        )
+        await poster.send(ctx, card, "send similar messages")
         print(f"{ctx.author.name} runs /similar in {guild.name}")
 
     # -------------------------------------------------------- on this day
@@ -1025,23 +1044,37 @@ class InsightsCog(discord.Cog):
         if not years:
             await ephemeral_notice(ctx, T(lang, "nothing_on_day", label=label))
             return
-        embed = embeds.info(
-            T(lang, "otd_title", label=label) + (f" · {user.display_name}" if user else ""), lang=lang
-        )
         snap = self.bot.mirror.snapshot()
-        jump = T(lang, "jump")
-        for year, count, picks in years[:6]:
-            lines = []
-            for idx, content in picks:
-                url = _jump(ctx.guild.id, int(snap.channel_id[idx]), int(snap.message_id[idx]))
-                lines.append(f"<@{int(snap.user_id[idx])}>: “{_snippet(content, 110)}” · [{jump}]({url})")
+        shown = years[:5]
+        found = await poster.people(
+            self.bot, ctx.guild, [int(snap.user_id[idx]) for _, _, picks in shown for idx, _ in picks], lang
+        )
+        blocks = []
+        for year, count, picks in shown:
             ago = today.year - year
-            embed.add_field(
-                name=T(lang, "otd_year", year=year, ago=ago, s="s" if ago != 1 else "", count=i18n.num(lang, count)),
-                value="\n".join(lines)[:1024] or "—",
-                inline=False,
-            )
-        await try_message(ctx.edit(embed=embed), "send on this day")
+            blocks.append(poster.Quotes(
+                T(lang, "otd_year", year=year, ago=ago, s="s" if ago != 1 else "", count=i18n.num(lang, count)),
+                [
+                    poster.Quote(
+                        poster.plain(content, ctx.guild, lang)[:220],
+                        found[int(snap.user_id[idx])],
+                        poster.channel_name(ctx.guild, int(snap.channel_id[idx])),
+                    )
+                    for idx, content in picks
+                ],
+                size=24,
+            ))
+        card = poster.Poster(
+            "on-this-day",
+            f"{T(lang, 'otd_kicker')}  ·  {ctx.guild.name}",
+            label,
+            subtitle=user.display_name if user else "",
+            person=await poster.member_person(user) if user else None,
+            blocks=blocks,
+            footer=T(lang, "times_in", tz=self.tz),
+            lang=lang,
+        )
+        await poster.send(ctx, card, "send on this day")
         print(f"{ctx.author.name} runs /on-this-day {label} in {ctx.guild.name}")
 
     def _on_this_day(self, guild_id: int, month: int, day: int, user_id: int | None, current_year: int):

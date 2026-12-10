@@ -213,3 +213,44 @@ def test_edit_and_soft_delete(loaded, tmp_path):
     assert reloaded.deleted[row] and again.contents([row]) == ["an entirely new edited text here"]
     assert again.corpus.build_chain([row]).successors(["entirely", "new"]) == [("edited", 1)]
     again.close()
+
+
+def test_style_models_build_in_background(loaded):
+    mirror, store, *_ = loaded
+
+    async def run():
+        models, building = await store.style_models(GUILD)
+        assert models is None and building  # first call only schedules
+        await store._style_tasks[GUILD]
+        models, building = await store.style_models(GUILD)
+        assert not building
+        # 105 is ignored; the other five users have >= 30 messages here.
+        assert sorted(models.attribution.user_ids.tolist()) == [100, 101, 102, 103, 104]
+        assert sorted(models.alts.user_ids.tolist()) == [100, 101, 102, 103, 104]
+        ranked = models.attribution.rank("message number 3 says hello world")
+        assert len(ranked) == 3 and abs(sum(p for _, p, _ in ranked)) <= 1.0
+        # Fresh models are not rebuilt; growth past the threshold is.
+        assert await store.style_models(GUILD) == (models, False)
+        models.rows = int(models.rows / 1.2)
+        assert (await store.style_models(GUILD))[1]
+        await store._style_tasks[GUILD]
+        assert store._style[GUILD] is not models
+
+    asyncio.run(run())
+
+
+def test_style_build_failure_backs_off(loaded, monkeypatch):
+    mirror, store, *_ = loaded
+
+    def broken(snap, guild_id):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(store, "_build_style", broken)
+
+    async def run():
+        await store.style_models(GUILD)
+        await store._style_tasks[GUILD]
+        # No retry right away after a failure.
+        assert await store.style_models(GUILD) == (None, False)
+
+    asyncio.run(run())

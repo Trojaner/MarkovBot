@@ -210,6 +210,10 @@ def generate_message(chain: "Chain", seed_tokens: list[str] | None) -> str | Non
 
 
 async def _get_webhook(channel: discord.TextChannel) -> discord.Webhook:
+    from ..api_commands import API_CALL, SendRefused
+
+    if API_CALL.get() is not None:
+        raise SendRefused("the impersonation webhook is not available to API commands")
     for webhook in await channel.webhooks():
         if webhook.name == WEBHOOK_NAME and webhook.token:
             return webhook
@@ -273,7 +277,18 @@ async def send_impersonation(
 ) -> None:
     """Send ``text`` through the impersonation webhook, as ``member`` or as
     the guild hive mind when ``member`` is None. With ``reply_to`` the
-    message carries a quote embed linking to the target message."""
+    message carries a quote embed linking to the target message.
+
+    For a command run through the HTTP API nothing is sent: the text is
+    recorded for the API client, which shows it only on its own screen."""
+    from ..api_commands import API_CALL
+
+    capture = getattr(channel, "markov_capture", None) or API_CALL.get()
+    if capture is not None:
+        hive = None if member is not None else T(lang, "hive_name", guild=channel.guild.name)
+        capture.impersonation(text, member, reply_to, hive)
+        return
+
     webhook = await _get_webhook(channel)
 
     kwargs: dict = {"content": text}

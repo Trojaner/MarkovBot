@@ -13,6 +13,7 @@ helpers here, so Turkish output also follows Turkish conventions
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from datetime import date, datetime
 from typing import TYPE_CHECKING
 
@@ -61,8 +62,17 @@ class Strings:
         return text.format(**values) if values else text
 
 
+# A language chosen by an API client for its own requests; it wins over the
+# server's language while that request's command runs.
+REQUESTED: ContextVar[str | None] = ContextVar("markov_requested_language", default=None)
+
+
 def language(bot: "MarkovBot", guild: "discord.Guild | int | None") -> str:
-    """The configured language of a server (English when unset)."""
+    """The configured language of a server (English when unset), or the
+    language an API request asked for."""
+    requested = REQUESTED.get()
+    if requested is not None:
+        return requested
     if guild is None:
         return DEFAULT
     guild_id = guild if isinstance(guild, int) else guild.id

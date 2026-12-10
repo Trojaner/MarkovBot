@@ -1,6 +1,7 @@
 """Small HTTP API for ingesting messages collected elsewhere (for example
 by a client-side importer) into the same tables and mirror that /import
-fills.
+fills, and for running the bot's commands for a client that shows the
+results locally (``api_commands``: nothing is posted to Discord).
 
 Configured by a TOML file that is not committed (``api.toml``)::
 
@@ -24,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
 
+from . import api_commands, api_context, i18n
 from .markov import generator
 from .semantic import backfill as semantic_backfill
 
@@ -212,6 +214,94 @@ async def _ingest(request: web.Request) -> web.Response:
     return web.json_response({"received": len(rows), "inserted": inserted})
 
 
+def _ids(payload: Any, *names: str) -> list[int]:
+    if not isinstance(payload, dict):
+        raise BadRequest("body must be an object")
+    return [_snowflake(payload.get(name), name) for name in names]
+
+
+async def _commands(request: web.Request) -> web.Response:
+    """The bot's slash commands and their options, for a client that
+    offers them locally."""
+    return web.json_response({
+        "commands": api_commands.catalog(request.app[BOT_KEY]),
+        "languages": i18n.LANGUAGES,
+    })
+
+
+async def _run_command(request: web.Request) -> web.Response:
+    """Runs a command without posting anything to Discord and returns
+    what it would have posted. Long commands return ``done: false`` and
+    a ``job_id`` to poll."""
+    bot: MarkovBot = request.app[BOT_KEY]
+    try:
+        payload = await request.json()
+        channel_id, user_id = _ids(payload, "channel_id", "user_id")
+        options = payload.get("options") or {}
+        if not isinstance(options, dict):
+            raise BadRequest("options must be an object")
+        job = await api_commands.run(
+            bot, request.match_info["name"], channel_id, user_id, options,
+            payload.get("context"), payload.get("language"),
+        )
+    except (BadRequest, api_commands.BadCommand) as error:
+        return web.json_response({"error": str(error)}, status=400)
+    except ValueError:
+        return web.json_response({"error": "body must be JSON"}, status=400)
+    return web.json_response(job.to_json())
+
+
+async def _job(request: web.Request) -> web.Response:
+    job = api_commands.JOBS.get(request.match_info["job_id"])
+    if job is None:
+        return web.json_response({"error": "unknown job"}, status=404)
+    return web.json_response(job.to_json())
+
+
+async def _guess_round(request: web.Request) -> web.Response:
+    """A solo /guess round: a real message and four possible authors."""
+    bot: MarkovBot = request.app[BOT_KEY]
+    try:
+        payload = await request.json()
+        guild_id, user_id = _ids(payload, "guild_id", "user_id")
+    except BadRequest as error:
+        return web.json_response({"error": str(error)}, status=400)
+    except ValueError:
+        return web.json_response({"error": "body must be JSON"}, status=400)
+    if str(user_id) in bot.config.blocked_user_ids:
+        return web.json_response({"error": "blocked"}, status=403)
+    try:
+        guild = api_context.build(bot, payload.get("context"))
+    except api_context.ContextError as error:
+        return web.json_response({"error": str(error)}, status=400)
+    if guild.id != guild_id:
+        return web.json_response({"error": "context.guild does not match guild_id"}, status=400)
+    language = payload.get("language")
+    if language is not None and language not in i18n.LANGUAGES:
+        return web.json_response({"error": "unknown language"}, status=400)
+    i18n.REQUESTED.set(language)
+    result = await bot.get_cog("GuessCog").solo_round(guild, user_id)
+    if isinstance(result, str):
+        return web.json_response({"error": result}, status=409)
+    return web.json_response(result)
+
+
+async def _guess_answer(request: web.Request) -> web.Response:
+    bot: MarkovBot = request.app[BOT_KEY]
+    try:
+        user_id, choice = _ids(await request.json(), "user_id", "choice")
+    except BadRequest as error:
+        return web.json_response({"error": str(error)}, status=400)
+    except ValueError:
+        return web.json_response({"error": "body must be JSON"}, status=400)
+    result = await bot.get_cog("GuessCog").solo_answer(
+        request.match_info["round_id"], user_id, choice
+    )
+    if result is None:
+        return web.json_response({"error": "unknown or finished round"}, status=404)
+    return web.json_response(result)
+
+
 def create_app(bot: "MarkovBot", key: str) -> web.Application:
     app = web.Application(middlewares=[_auth], client_max_size=MAX_BODY_BYTES)
     app[BOT_KEY] = bot
@@ -220,10 +310,16 @@ def create_app(bot: "MarkovBot", key: str) -> web.Application:
     app.router.add_get("/api/channels/{channel_id}", _channel)
     app.router.add_get("/api/channels/{channel_id}/authors", _authors)
     app.router.add_post("/api/messages", _ingest)
+    app.router.add_get("/api/commands", _commands)
+    app.router.add_post("/api/commands/{name}", _run_command)
+    app.router.add_get("/api/jobs/{job_id}", _job)
+    app.router.add_post("/api/guess", _guess_round)
+    app.router.add_post("/api/guess/{round_id}", _guess_answer)
     return app
 
 
 async def start(bot: "MarkovBot", config: ApiConfig) -> web.AppRunner:
+    api_commands.guard_http(bot)
     runner = web.AppRunner(create_app(bot, config.key), access_log=None)
     await runner.setup()
     await web.TCPSite(runner, config.host, config.port).start()

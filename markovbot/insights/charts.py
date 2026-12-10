@@ -137,9 +137,9 @@ def _date_axis(ax, x: Sequence[datetime], lang: str = "en"):
     ax.xaxis.set_major_formatter(_date_formatter(lang))
 
 
-def _save(fig, plt) -> bytes:
+def _save(fig, plt, scale: float = 1.0) -> bytes:
     buffer = io.BytesIO()
-    fig.savefig(buffer, format="png", facecolor=SURFACE)
+    fig.savefig(buffer, format="png", facecolor=SURFACE, dpi=DPI * scale)
     plt.close(fig)
     return buffer.getvalue()
 
@@ -153,6 +153,7 @@ def line_chart(
     percent: bool = False,
     dates: bool = True,
     lang: str = "en",
+    scale: float = 1.0,
 ) -> bytes:
     """Lines over a shared x axis; at most 8 series (callers fold the
     rest), each in its fixed categorical slot."""
@@ -201,7 +202,7 @@ def line_chart(
                     annotation_clip=False,
                 )
                 placed.append(value)
-    return _save(fig, plt)
+    return _save(fig, plt, scale)
 
 
 def _fmt(value: float, percent: bool, lang: str = "en") -> str:
@@ -218,6 +219,7 @@ def column_chart(
     percent: bool = False,
     label_every: int = 1,
     lang: str = "en",
+    scale: float = 1.0,
 ) -> bytes:
     """One series of columns: 4px rounded top, square at the baseline,
     capped at 24px wide; ``highlight`` gets its value printed on the cap."""
@@ -264,4 +266,4 @@ def column_chart(
         fontsize=9.5,
     )
     ax.yaxis.set_major_formatter(_y_formatter(percent, lang))
-    return _save(fig, plt)
+    return _save(fig, plt, scale)

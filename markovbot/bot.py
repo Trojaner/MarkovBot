@@ -2,6 +2,7 @@ import asyncio
 
 import aiohttp
 import discord
+import numpy as np
 
 from . import importer, semantic
 from .games import GuessCog
@@ -87,6 +88,7 @@ class MarkovBot(discord.Bot):
             self.mirror.run_sync_loop(self.config.mirror_sync_interval)
         )
         asyncio.create_task(userstats.warm_profiles(self))
+        asyncio.create_task(self._warm_style())
         if self.config.semantic_auto_embed and self.semantic.available:
             asyncio.create_task(self._auto_embed_loop())
 
@@ -118,6 +120,17 @@ class MarkovBot(discord.Bot):
             asyncio.create_task(self._import_resume_loop())
         else:
             asyncio.create_task(self._resume_pending_imports())
+
+    async def _warm_style(self) -> None:
+        """Train the /whosaidit and /altdetector style models ahead of
+        the first command; commands also start a build when needed."""
+        if not self.semantic.available:
+            return
+        await self.mirror.embeddings_ready.wait()
+        # Every server in the mirror, not just self.guilds: servers fed
+        # through the ingestion API can run commands without the bot.
+        guild_ids = np.unique(self.mirror.snapshot().guild_id)
+        await self.semantic.warm_style([int(g) for g in guild_ids])
 
     async def _auto_embed_loop(self) -> None:
         await asyncio.sleep(AUTO_EMBED_INITIAL_DELAY)

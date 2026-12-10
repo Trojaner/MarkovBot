@@ -12,8 +12,9 @@ from typing import TYPE_CHECKING
 
 import discord
 
-from .. import embeds, i18n
+from .. import i18n
 from ..i18n import Strings
+from ..insights import poster
 from ..markov import generator
 from ..util import ephemeral_notice, is_blocked, safe_defer, try_message
 
@@ -50,11 +51,10 @@ T = Strings({
         " — bot sahibinden kurmasını iste.",
     ),
     "no_keywords": ("(no keywords)", "(anahtar kelime yok)"),
-    "title": ("Topics", "Konular"),
-    "field": (
-        "{share} · {count} messages\n_{snippet}_",
-        "{share} · {count} mesaj\n_{snippet}_",
-    ),
+    "kicker": ("Topics", "Konular"),
+    "subtitle": ("What the server talks about", "Sunucu nelerden bahsediyor"),
+    "last_days": ("last {days} days", "son {days} gün"),
+    "messages": ("{count} messages", "{count} mesaj"),
     "footer": (
         "Sampled {sample} of {total} embedded messages",
         "{total} gömülmüş mesajdan {sample} tanesi örneklendi",
@@ -235,29 +235,38 @@ class TopicsCog(discord.Cog):
 
         total_embedded = await self.bot.semantic.embedded_count(guild.id)
 
-        embed = embeds.info(T(lang, "title"), lang=lang)
-        for label, count, example in clusters[:MAX_CLUSTER_FIELDS]:
-            share = count / len(contents)
-            snippet = discord.utils.escape_markdown(
-                " ".join(example.split())[:EXAMPLE_MAX_CHARS]
+        shown = clusters[:MAX_CLUSTER_FIELDS]
+        biggest = max((count for _, count, _ in shown), default=1)
+        rows = [
+            poster.Row(
+                label,
+                i18n.pct(lang, count / len(contents)),
+                count / biggest,
+                T(lang, "messages", count=i18n.num(lang, count)),
+                quote=f"“{poster.plain(example, guild, lang)[:EXAMPLE_MAX_CHARS * 2]}”",
             )
-            embed.add_field(
-                name=label[:256],
-                value=T(
-                    lang,
-                    "field",
-                    share=i18n.pct(lang, share),
-                    count=i18n.num(lang, count),
-                    snippet=snippet,
-                ),
-                inline=False,
-            )
-        embed.set_footer(
-            text=T(
-                lang,
-                "footer",
-                sample=i18n.num(lang, len(contents)),
-                total=i18n.num(lang, total_embedded),
-            )
+            for label, count, example in shown
+        ]
+        scope = " · ".join(
+            part for part in (
+                f"#{channel.name}" if channel else "",
+                T(lang, "last_days", days=i18n.num(lang, days)) if days is not None else "",
+            ) if part
         )
-        await try_message(ctx.edit(embed=embed), "send topics overview")
+        card = poster.Poster(
+            "topics",
+            f"{T(lang, 'kicker')}  ·  {guild.name}",
+            T(lang, "subtitle"),
+            subtitle=scope,
+            blocks=[
+                poster.Ranking("", rows),
+                poster.Note(T(
+                    lang,
+                    "footer",
+                    sample=i18n.num(lang, len(contents)),
+                    total=i18n.num(lang, total_embedded),
+                )),
+            ],
+            lang=lang,
+        )
+        await poster.send(ctx, card, "send topics overview")

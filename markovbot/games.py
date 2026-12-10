@@ -4,7 +4,11 @@ buttons within the round time; scores persist in guess_scores."""
 from __future__ import annotations
 
 import asyncio
+import base64
 import random
+import time
+import uuid
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 import discord
@@ -12,6 +16,7 @@ import numpy as np
 
 from . import embeds, i18n
 from .i18n import Strings
+from .insights import poster
 from .markov.generator import cache_loading_notice
 from .util import ephemeral_notice, is_blocked, safe_defer, snippet, try_message
 
@@ -48,11 +53,13 @@ T = Strings({
     "nobody_right": ("Nobody got it.", "Kimse bilemedi."),
     "nobody_guessed": ("Nobody guessed.", "Kimse tahmin etmedi."),
     "no_games": ("Nobody has played /guess here yet.", "Burada henüz kimse /guess oynamadı."),
-    "leaderboard_title": ("/guess leaderboard", "/guess sıralaması"),
-    "leaderboard_row": (
-        "**{rank}.** {mention} — {correct} right of {played} ({share})",
-        "**{rank}.** {mention} — {played} tahminde {correct} doğru ({share})",
-    ),
+    "leaderboard_kicker": ("/guess leaderboard", "/guess sıralaması"),
+    "leaderboard_title": ("Best guessers", "En iyi tahminciler"),
+    "leaderboard_row": ("{correct} right of {played}", "{played} tahminde {correct} doğru"),
+    "correct": ("Correct", "Doğru"),
+    "wrong": ("Not quite", "Olmadı"),
+    "your_pick": ("Your pick", "Seçimin"),
+    "author": ("Written by", "Yazan"),
 })
 
 
@@ -124,10 +131,95 @@ class GuessView(discord.ui.View):
                 button.style = discord.ButtonStyle.success
 
 
+SOLO_ROUND_SECONDS = 600
+MAX_SOLO_ROUNDS = 64
+
+
 class GuessCog(discord.Cog):
     def __init__(self, bot: "MarkovBot") -> None:
         self.bot = bot
         self._running: set[int] = set()
+        # Solo rounds started through the HTTP API: id -> round.
+        self._solo: dict[str, dict] = {}
+
+    async def solo_round(self, guild: discord.Guild, player: int) -> dict | str:
+        """A round for one player, answered with ``solo_answer``; a notice
+        string when no round can be made."""
+        lang = i18n.language(self.bot, guild)
+        if not self.bot.mirror.messages_ready.is_set():
+            return cache_loading_notice(lang, self.bot.mirror)
+        picked = await asyncio.to_thread(self._pick, guild.id)
+        if picked is None:
+            return T(lang, "not_enough_players", choices=CHOICES,
+                     messages=i18n.num(lang, MIN_AUTHOR_MESSAGES))
+        idx, content, author, active = picked
+        options = [author, *await self._decoys(guild.id, author, active)]
+        random.shuffle(options)
+        found = await poster.people(self.bot, guild, options, lang)
+        names = [found[u].name for u in options]
+        now = time.monotonic()
+        for key in [k for k, r in self._solo.items() if r["expires"] < now]:
+            del self._solo[key]
+        while len(self._solo) >= MAX_SOLO_ROUNDS:
+            self._solo.pop(next(iter(self._solo)))
+        round_id = uuid.uuid4().hex
+        snap = self.bot.mirror.snapshot()
+        self._solo[round_id] = {
+            "guild_id": guild.id, "player": player, "author": author,
+            "options": options, "expires": now + SOLO_ROUND_SECONDS,
+            "channel_id": int(snap.channel_id[idx]), "message_id": int(snap.message_id[idx]),
+            "unix": int(snap.time[idx] // 1_000_000),
+            "content": content, "people": found, "guild": guild, "lang": lang,
+        }
+        return {
+            "round_id": round_id,
+            "title": T(lang, "question_title"),
+            "content": content,
+            "options": [{"user_id": str(u), "name": n} for u, n in zip(options, names)],
+        }
+
+    async def solo_answer(self, round_id: str, player: int, choice: int) -> dict | None:
+        game = self._solo.get(round_id)
+        if game is None or game["player"] != player or choice not in game["options"]:
+            return None
+        del self._solo[round_id]
+        correct = choice == game["author"]
+        try:
+            await self.bot.db.record_guesses(game["guild_id"], [(player, correct)])
+        except Exception as exc:
+            print(f"/guess: could not record score: {exc!r}")
+        png = await asyncio.to_thread(poster.render, self._reveal(game, choice, correct))
+        return {
+            "correct": correct,
+            "card": base64.b64encode(png).decode(),
+            "author_id": str(game["author"]),
+            "choice": str(choice),
+            "guild_id": str(game["guild_id"]),
+            "channel_id": str(game["channel_id"]),
+            "message_id": str(game["message_id"]),
+            "timestamp": game["unix"],
+        }
+
+    @staticmethod
+    def _reveal(game: dict, choice: int, correct: bool) -> poster.Poster:
+        """The answer of a solo round as a card."""
+        lang = game["lang"]
+        author = game["people"][game["author"]]
+        when = datetime.fromtimestamp(game["unix"], timezone.utc)
+        blocks: list = [poster.Quotes(T(lang, "author"), [
+            poster.Quote(poster.plain(game["content"], game["guild"], lang)[:MAX_SHOWN], author, i18n.fmt_date(lang, when)),
+        ], size=30)]
+        if not correct:
+            blocks.append(poster.Facts("", [(T(lang, "your_pick"), game["people"][choice].name)]))
+        return poster.Poster(
+            "guess",
+            f"{T(lang, 'question_title')}  ·  {game['guild'].name}",
+            T(lang, "correct" if correct else "wrong"),
+            subtitle=T(lang, "answer_title", name=author.name),
+            person=author,
+            blocks=blocks,
+            lang=lang,
+        )
 
     def _pick(self, guild_id: int):
         """A random message (mirror idx) and three decoy authors, chosen
@@ -277,17 +369,21 @@ class GuessCog(discord.Cog):
         if not rows:
             await ephemeral_notice(ctx, T(lang, "no_games"))
             return
-        board = embeds.info(T(lang, "leaderboard_title"), lang=lang)
-        board.description = "\n".join(
-            T(
-                lang,
-                "leaderboard_row",
-                rank=rank,
-                mention=f"<@{user}>",
-                correct=i18n.num(lang, correct),
-                played=i18n.num(lang, played),
-                share=i18n.pct(lang, correct / played),
-            )
-            for rank, (user, correct, played) in enumerate(rows, start=1)
+        found = await poster.people(self.bot, ctx.guild, [user for user, _, _ in rows], lang)
+        card = poster.Poster(
+            "guess-leaderboard",
+            f"{T(lang, 'leaderboard_kicker')}  ·  {ctx.guild.name}",
+            T(lang, "leaderboard_title"),
+            blocks=[poster.Ranking("", [
+                poster.Row(
+                    found[user].name,
+                    i18n.pct(lang, correct / played),
+                    correct / played,
+                    T(lang, "leaderboard_row", correct=i18n.num(lang, correct), played=i18n.num(lang, played)),
+                    found[user],
+                )
+                for user, correct, played in rows
+            ])],
+            lang=lang,
         )
-        await try_message(ctx.edit(embed=board), "send guess leaderboard")
+        await poster.send(ctx, card, "send guess leaderboard")

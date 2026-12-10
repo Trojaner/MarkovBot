@@ -9,6 +9,7 @@ to the mirror after commit."""
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Sequence
 
@@ -24,6 +25,14 @@ from ..mirror import (
     from_micros,
     to_micros,
 )
+from .stylometry import (
+    AltIndex,
+    Attribution,
+    SharedHabit,
+    build_alt_index,
+    build_attribution,
+    similar_messages,
+)
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -33,6 +42,11 @@ if TYPE_CHECKING:
     from ..mirror import Mirror
 
 MIN_STYLE_MESSAGES = 30
+# Style models (stylometry.py) are rebuilt once a server's message count
+# has grown this much, or once they are this old and anything changed.
+STYLE_REBUILD_GROWTH = 0.10
+STYLE_REBUILD_AGE = 6 * 3600.0
+STYLE_RETRY_AFTER = 600.0  # after a failed build
 
 T = Strings({
     "warming_up": (
@@ -93,6 +107,45 @@ class Centroids:
     matrix: np.ndarray  # float32, one row per user
 
 
+@dataclass
+class AltEvidence:
+    """Why two users look like the same person, for /altdetector user."""
+
+    signals: dict  # signal -> (z-score, share of pairs less alike)
+    habits: list[SharedHabit]
+    words: list[str]
+    examples: list[tuple[str, str, float]]  # (text_a, text_b, similarity)
+    spans: tuple[tuple["datetime", "datetime"], tuple["datetime", "datetime"]]
+    hours: tuple[np.ndarray, np.ndarray]  # share of messages per hour, display timezone
+    channels: list[tuple[int, float, float]]  # shared channels: each user's share there
+
+
+# Messages per user searched for similar examples (the most recent).
+EVIDENCE_RECENT = 1500
+SHARED_CHANNEL_SHARE = 0.05
+
+
+@dataclass
+class StyleModels:
+    attribution: Attribution | None  # None: fewer than two profiled users
+    alts: AltIndex | None  # None: fewer than three profiled users
+    rows: int  # messages the models were built from
+    built_at: float  # time.monotonic()
+
+
+def _utc_offset_seconds(zone: str) -> int:
+    """The display timezone's current UTC offset (hour histograms shift
+    by it; DST changes within the history are ignored)."""
+    from datetime import datetime as _datetime
+    from zoneinfo import ZoneInfo
+
+    try:
+        offset = _datetime.now(ZoneInfo(zone)).utcoffset()
+    except Exception:
+        return 0
+    return int(offset.total_seconds()) if offset else 0
+
+
 def _round_half(vec) -> np.ndarray:
     """Queries were compared as halfvec in Postgres; keep that rounding."""
     return np.asarray(vec, dtype=np.float32).astype(np.float16).astype(np.float32)
@@ -145,6 +198,11 @@ class SemanticStore:
         )
         self._centroids: dict[int, Centroids] = {}
         self._centroid_locks: dict[int, asyncio.Lock] = {}
+        self._style: dict[int, StyleModels] = {}
+        self._style_tasks: dict[int, asyncio.Task] = {}
+        self._style_failed: dict[int, float] = {}
+        # Builds run one at a time: training is CPU and memory heavy.
+        self._style_build_lock = asyncio.Lock()
 
     @property
     def ready(self) -> bool:
@@ -449,36 +507,131 @@ class SemanticStore:
         )
         return ranked[:limit]
 
-    async def style_pairs(
-        self, guild_id: int, *, min_similarity: float = 0.9, limit: int = 10
-    ) -> list[tuple[int, int, float, int, int]]:
-        """User pairs whose mean-centered style centroids are at least
-        this similar: (user_a, user_b, similarity, messages_a,
-        messages_b), most similar first. Needs >= 3 profiles - raw
-        (uncentered) similarities are all near 1 and would flag every
-        pair."""
-        result = await self.centroids(guild_id)
-        visible = self._visible(result)
-        user_ids = result.user_ids[visible]
-        if len(user_ids) < 3:
-            return []
-        counts = result.counts[visible]
-        matrix = result.matrix[visible]
-        matrix = matrix - matrix.mean(axis=0)
-        matrix = matrix / np.maximum(np.linalg.norm(matrix, axis=1, keepdims=True), 1e-9)
-        similarities = matrix @ matrix.T
-        a, b = np.nonzero(np.triu(similarities >= min_similarity, k=1))
-        order = np.argsort(-similarities[a, b], kind="stable")[:limit]
-        return [
-            (
-                int(user_ids[a[i]]),
-                int(user_ids[b[i]]),
-                float(similarities[a[i], b[i]]),
-                int(counts[a[i]]),
-                int(counts[b[i]]),
+    # -------------------------------------------------------- style models
+
+    def _build_style(self, snap: Snapshot, guild_id: int) -> StyleModels:
+        rows = self._filter(snap, guild_id)  # ignored users never appear
+        texts = self._mirror.contents(rows)
+        user_ids = snap.user_id[rows]
+        alts = build_alt_index(
+            user_ids, texts, snap.embeddings,
+            min_messages=MIN_STYLE_MESSAGES, embedding_rows=rows,
+        )
+        attribution = build_attribution(
+            user_ids, texts, min_messages=MIN_STYLE_MESSAGES
+        )
+        return StyleModels(attribution, alts, len(rows), time.monotonic())
+
+    def _style_stale(self, guild_id: int, models: StyleModels | None) -> bool:
+        failed = self._style_failed.get(guild_id)
+        if failed is not None and time.monotonic() - failed < STYLE_RETRY_AFTER:
+            return False
+        if models is None:
+            return True
+        rows = len(self._filter(self._mirror.snapshot(), guild_id))
+        if rows >= models.rows * (1 + STYLE_REBUILD_GROWTH):
+            return True
+        return rows != models.rows and (
+            time.monotonic() - models.built_at >= STYLE_REBUILD_AGE
+        )
+
+    async def _run_style_build(self, guild_id: int) -> None:
+        try:
+            async with self._style_build_lock:
+                started = time.monotonic()
+                snap = self._mirror.snapshot()
+                models = await asyncio.to_thread(self._build_style, snap, guild_id)
+                self._style[guild_id] = models
+                self._style_failed.pop(guild_id, None)
+                candidates = (
+                    0 if models.attribution is None
+                    else len(models.attribution.user_ids)
+                )
+                profiles = 0 if models.alts is None else len(models.alts.user_ids)
+                print(
+                    f"Style models for guild {guild_id}: {models.rows} messages,"
+                    f" {candidates} attribution candidates, {profiles} alt"
+                    f" profiles in {time.monotonic() - started:.0f}s"
+                )
+        except Exception as exc:  # keep serving the previous models
+            self._style_failed[guild_id] = time.monotonic()
+            print(f"Style model build failed for guild {guild_id}: {exc!r}")
+        finally:
+            self._style_tasks.pop(guild_id, None)
+
+    def _schedule_style(self, guild_id: int) -> asyncio.Task:
+        task = self._style_tasks.get(guild_id)
+        if task is None:
+            task = asyncio.create_task(self._run_style_build(guild_id))
+            self._style_tasks[guild_id] = task
+        return task
+
+    async def style_models(self, guild_id: int) -> tuple[StyleModels | None, bool]:
+        """The guild's current style models (possibly a little stale) and
+        whether a build is running. Missing or stale models are rebuilt
+        in the background; callers never wait for training."""
+        models = self._style.get(guild_id)
+        if guild_id not in self._style_tasks and self._style_stale(guild_id, models):
+            self._schedule_style(guild_id)
+        return models, guild_id in self._style_tasks
+
+    async def alt_evidence(
+        self, guild_id: int, index: AltIndex, user_a: int, user_b: int, *, examples: int = 2
+    ) -> AltEvidence:
+        snap = self._mirror.snapshot()
+        offset = _utc_offset_seconds(self._config.display_timezone)
+
+        def per_user(user_id: int):
+            rows = self._filter(snap, guild_id, user_id=user_id)
+            rows = rows[np.argsort(snap.time[rows], kind="stable")]
+            times = snap.time[rows]
+            hours = ((times // 1_000_000 + offset) // 3600) % 24
+            hist = np.bincount(hours.astype(np.int64), minlength=24).astype(np.float64)
+            channels, counts = np.unique(snap.channel_id[rows], return_counts=True)
+            return rows, times, hist / max(hist.sum(), 1), dict(
+                zip(channels.tolist(), (counts / max(len(rows), 1)).tolist())
             )
-            for i in order
-        ]
+
+        def run() -> AltEvidence:
+            rows_a, times_a, hours_a, channels_a = per_user(user_a)
+            rows_b, times_b, hours_b, channels_b = per_user(user_b)
+            shared = sorted(
+                (
+                    (channel, channels_a[channel], channels_b[channel])
+                    for channel in channels_a.keys() & channels_b.keys()
+                    if min(channels_a[channel], channels_b[channel]) >= SHARED_CHANNEL_SHARE
+                ),
+                key=lambda item: -min(item[1], item[2]),
+            )[:3]
+            found = []
+            if index.chars is not None and len(rows_a) and len(rows_b):
+                recent_a, recent_b = rows_a[-EVIDENCE_RECENT:], rows_b[-EVIDENCE_RECENT:]
+                found = similar_messages(
+                    self._mirror.contents(recent_a), snap.embeddings[recent_a],
+                    self._mirror.contents(recent_b), snap.embeddings[recent_b],
+                    index.chars, limit=examples,
+                )
+
+            def span(times):
+                return (from_micros(times[0]), from_micros(times[-1]))
+
+            return AltEvidence(
+                signals=index.signal_breakdown(user_a, user_b),
+                habits=index.shared_habits(user_a, user_b),
+                words=index.shared_words(user_a, user_b),
+                examples=found,
+                spans=(span(times_a), span(times_b)),
+                hours=(hours_a, hours_b),
+                channels=shared,
+            )
+
+        return await asyncio.to_thread(run)
+
+    async def warm_style(self, guild_ids: Sequence[int]) -> None:
+        """Build every guild's style models, one after another."""
+        for guild_id in guild_ids:
+            if self._style_stale(guild_id, self._style.get(guild_id)):
+                await self._schedule_style(guild_id)
 
     async def user_centroid(self, guild_id: int, user_id: int) -> np.ndarray | None:
         result = await self.centroids(guild_id)

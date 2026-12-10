@@ -5,9 +5,10 @@ from typing import TYPE_CHECKING
 
 import discord
 
-from .. import embeds, i18n
+from .. import i18n
 from ..i18n import Strings
-from ..util import is_blocked, normalize, safe_defer, try_message
+from ..insights import poster
+from ..util import is_blocked, safe_defer, try_message
 from .embedder import get_embedder
 
 if TYPE_CHECKING:
@@ -15,7 +16,7 @@ if TYPE_CHECKING:
 
 SIMILARITY_THRESHOLD = 0.72
 SNIPPET_LENGTH = 120
-MAX_DESCRIPTION_LENGTH = 4096
+MAX_RESULTS = 6
 
 T = Strings({
     "server_only": ("Cannot run command here.", "Bu komut burada çalışmaz."),
@@ -36,11 +37,8 @@ T = Strings({
         "Henüz gömülmüş mesaj yok — bot sahibinden /embed çalıştırmasını iste.",
     ),
     "no_matches": ("No matching messages found.", "Eşleşen mesaj bulunamadı."),
-    "hit": (
-        "**{sim}** {user} in {channel} <t:{unix}:R>\n{snippet} · [Jump]({url})",
-        "**{sim}** {user} · {channel} <t:{unix}:R>\n{snippet} · [Mesaja git]({url})",
-    ),
-    "title": ("Search results", "Arama sonuçları"),
+    "kicker": ("Search", "Arama"),
+    "results": ("Results", "Sonuçlar"),
 })
 
 
@@ -145,35 +143,30 @@ class SearchCog(discord.Cog):
             )
             return
 
-        lines: list[str] = []
-        length = 0
-        for message_id, channel_id, user_id, content, when, sim in hits:
-            snippet = discord.utils.escape_markdown(
-                normalize(content.replace("\n", " "))[:SNIPPET_LENGTH]
+        hits = hits[:MAX_RESULTS]
+        found = await poster.people(self.bot, guild, [row[2] for row in hits], lang)
+        quotes = [
+            poster.Quote(
+                poster.plain(content, guild, lang)[:SNIPPET_LENGTH * 2],
+                found[user_id],
+                f"{poster.channel_name(guild, channel_id)}  ·  "
+                f"{i18n.fmt_date(lang, when.replace(tzinfo=timezone.utc))}",
+                i18n.pct(lang, sim),
             )
-            unix = int(when.replace(tzinfo=timezone.utc).timestamp())
-            url = (
-                f"https://discord.com/channels/{guild.id}"
-                f"/{channel_id}/{message_id}"
-            )
-            line = T(
-                lang,
-                "hit",
-                sim=i18n.pct(lang, sim),
-                user=f"<@{user_id}>",
-                channel=f"<#{channel_id}>",
-                unix=unix,
-                snippet=snippet,
-                url=url,
-            )
-            if length + len(line) + 2 > MAX_DESCRIPTION_LENGTH:
-                break
-            lines.append(line)
-            length += len(line) + 2
-
-        result = embeds.info(T(lang, "title"), lang=lang)
-        result.description = "\n\n".join(lines)
-        await try_message(
-            ctx.followup.send(embed=result, ephemeral=True),
-            "send search results",
+            for message_id, channel_id, user_id, content, when, sim in hits
+        ]
+        card = poster.Poster(
+            "search",
+            f"{T(lang, 'kicker')}  ·  {guild.name}",
+            poster.plain(query, guild, lang)[:160],
+            title_style="quote",
+            subtitle=" · ".join(
+                part for part in (
+                    user.display_name if user else "",
+                    f"#{channel.name}" if channel else "",
+                ) if part
+            ),
+            blocks=[poster.Quotes(T(lang, "results"), quotes)],
+            lang=lang,
         )
+        await poster.send(ctx, card, "send search results", followup=True, ephemeral=True)

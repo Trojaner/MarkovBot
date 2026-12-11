@@ -218,22 +218,39 @@ LEXICAL_FLOOR = 0.78
 MIN_TOPIC_WORD = 4
 
 
-def on_topic(corpus, rows: np.ndarray, sims: np.ndarray, topic: str) -> np.ndarray:
+def topic_threshold(sims: np.ndarray) -> float:
+    """The semantic cut for a query: short chat scores high against
+    everything, so it sits above the query's own baseline."""
+    return max(TOPIC_FLOOR, float(np.quantile(sims, TOPIC_QUANTILE)) + TOPIC_MARGIN)
+
+
+def on_topic(
+    corpus,
+    rows: np.ndarray,
+    sims: np.ndarray,
+    topic: str,
+    threshold: float | None = None,
+    *,
+    all_words: bool = False,
+) -> np.ndarray:
     """Which rows are about ``topic``: semantically close beyond the
     query's own baseline (short chat scores high against everything, so
     the cut is max(floor, 99.5th percentile + margin)), or mentioning a
     topic word (prefix match, so inflected forms count) while not being
-    unrelated to it."""
+    unrelated to it. ``threshold`` replaces the semantic cut;
+    ``all_words`` requires every topic word instead of any."""
     if len(rows) == 0:
         return np.zeros(0, dtype=bool)
-    threshold = max(TOPIC_FLOOR, float(np.quantile(sims, TOPIC_QUANTILE)) + TOPIC_MARGIN)
+    if threshold is None:
+        threshold = topic_threshold(sims)
     mask = sims >= threshold
     words = [w for w in topic.split() if len(w) >= MIN_TOPIC_WORD]
     if words:
-        lexical = np.asarray(
-            corpus.rows_matching_prefixes(rows.astype(np.uint32).tolist(), words),
-            dtype=bool,
-        )
+        ids = rows.astype(np.uint32).tolist()
+        groups = [[w] for w in words] if all_words else [words]
+        lexical = np.ones(len(rows), dtype=bool)
+        for group in groups:
+            lexical &= np.asarray(corpus.rows_matching_prefixes(ids, group), dtype=bool)
         mask |= lexical & (sims >= LEXICAL_FLOOR)
     return mask
 

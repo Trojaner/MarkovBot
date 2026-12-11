@@ -267,3 +267,76 @@ def column_chart(
     )
     ax.yaxis.set_major_formatter(_y_formatter(percent, lang))
     return _save(fig, plt, scale)
+
+
+def area_chart(
+    x: Sequence[datetime],
+    values: Sequence[float],
+    title: str,
+    subtitle: str | None = None,
+    *,
+    average_label: str | None = None,
+    lang: str = "en",
+    scale: float = 1.0,
+) -> bytes:
+    """One series over time as a line over a gradient-filled area, with a
+    dashed average line and the peak marked and labeled."""
+    import matplotlib.dates as mdates
+    import numpy as np
+    from matplotlib.colors import to_rgb
+
+    fig, ax, plt = _figure(title, subtitle)
+    fig.subplots_adjust(right=0.9)
+    color = SERIES[0]
+    y = np.asarray(values, dtype=np.float64)
+    if len(y) == 0:
+        return _save(fig, plt, scale)
+    top = float(y.max()) or 1.0
+    xs = mdates.date2num(list(x))
+
+    ax.plot(
+        x, y, color=color, linewidth=2.2, solid_joinstyle="round",
+        solid_capstyle="round", zorder=4,
+    )
+    if len(y) >= 2:
+        # A vertical gradient (stronger under the peaks) clipped to the area.
+        area = ax.fill_between(x, y, 0, color="none", linewidth=0)
+        gradient = np.zeros((256, 1, 4))
+        gradient[:, 0, :3] = to_rgb(color)
+        gradient[:, 0, 3] = np.linspace(0.0, 0.6, 256) ** 1.3
+        image = ax.imshow(
+            gradient, aspect="auto", origin="lower", interpolation="bicubic",
+            extent=(xs[0], xs[-1], 0, top), zorder=3,
+        )
+        image.set_clip_path(area.get_paths()[0], transform=ax.transData)
+        ax.set_xlim(xs[0], xs[-1])
+    ax.set_ylim(0, top * 1.22)
+
+    mean = float(y.mean())
+    if mean >= 0.05 and len(y) >= 3:
+        ax.axhline(mean, color=MUTED, linewidth=1, linestyle=(0, (3, 3)), zorder=2)
+        ax.annotate(
+            average_label or _fmt(mean, False, lang), (1.0, mean), xycoords=("axes fraction", "data"),
+            xytext=(8, 0), textcoords="offset points", color=MUTED, fontsize=9.5,
+            va="center", annotation_clip=False,
+        )
+
+    peak = int(np.argmax(y))
+    if y[peak] > 0:
+        ax.scatter([x[peak]], [y[peak]], s=90, color=color, edgecolors=SURFACE, linewidths=2.5, zorder=5)
+        ax.scatter([x[peak]], [y[peak]], s=260, color=color, alpha=0.18, linewidths=0, zorder=4)
+        ha = "right" if peak > len(y) * 0.85 else "left" if peak < len(y) * 0.15 else "center"
+        ax.annotate(
+            _fmt(float(y[peak]), False, lang), (x[peak], y[peak]), xytext=(0, 11),
+            textcoords="offset points", ha=ha, color=INK, fontsize=11.5,
+            annotation_clip=False, zorder=6,
+        )
+    if peak != len(y) - 1:
+        ax.scatter([x[-1]], [y[-1]], s=40, color=color, edgecolors=SURFACE, linewidths=2, zorder=5)
+
+    ax.yaxis.set_major_formatter(_y_formatter(False, lang))
+    from matplotlib.ticker import MaxNLocator
+
+    ax.yaxis.set_major_locator(MaxNLocator(nbins=5, integer=True))
+    _date_axis(ax, x, lang)
+    return _save(fig, plt, scale)

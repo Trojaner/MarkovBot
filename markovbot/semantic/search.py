@@ -1,22 +1,52 @@
+"""/search: semantic search over the imported messages.
+
+The query is embedded and compared with every message embedding in the
+chosen scope. A message is a result when it is semantically close beyond
+the query's own baseline (``data.on_topic``, the cut /trend uses) or
+contains every query word while not being unrelated to it; ``similarity``
+replaces the semantic cut. Results are ordered by relevance or by date,
+counted, charted over the period and shown ten per page, with buttons to
+turn pages."""
+
 from __future__ import annotations
 
+import asyncio
+import io
+from dataclasses import dataclass
 from datetime import timezone
 from typing import TYPE_CHECKING
 
 import discord
+import numpy as np
 
 from .. import i18n
 from ..i18n import Strings
-from ..insights import poster
-from ..util import is_blocked, safe_defer, try_message
+from ..insights import charts, poster
+from ..insights.commands import PERIOD_HELP, _long_bucket_label, _unit, period_option
+from ..insights.data import (
+    bucket_counts,
+    local_micros,
+    make_buckets,
+    on_topic,
+    scope_mask,
+    similarities,
+    topic_threshold,
+)
+from ..insights.periods import Period, PeriodError, parse_period
+from ..mirror import from_micros
+from ..util import ephemeral_notice, is_blocked, safe_defer, try_message
 from .embedder import get_embedder
 
 if TYPE_CHECKING:
     from ..bot import MarkovBot
 
-SIMILARITY_THRESHOLD = 0.72
-SNIPPET_LENGTH = 120
-MAX_RESULTS = 6
+PAGE_SIZE = 10
+SNIPPET_LENGTH = 240
+DEFAULT_PERIOD = "1y"
+# Buttons stop working (and are removed) after this long without a click.
+VIEW_TIMEOUT = 15 * 60
+
+SORTS = ("relevance", "newest", "oldest")
 
 T = Strings({
     "server_only": ("Cannot run command here.", "Bu komut burada çalışmaz."),
@@ -33,13 +63,293 @@ T = Strings({
         " — bot sahibinden logları kontrol etmesini iste.",
     ),
     "no_embeddings": (
-        "No embedded messages yet — ask the bot owner to run /embed.",
-        "Henüz gömülmüş mesaj yok — bot sahibinden /embed çalıştırmasını iste.",
+        "No embedded messages for {label} — ask the bot owner to run /embed"
+        " or try a longer period.",
+        "Bu dönemde gömülmüş mesaj yok ({label}) — bot sahibinden /embed"
+        " çalıştırmasını iste ya da daha uzun bir dönem dene.",
     ),
-    "no_matches": ("No matching messages found.", "Eşleşen mesaj bulunamadı."),
+    "no_matches": (
+        "No matching messages for {label}.",
+        "Bu dönemde eşleşen mesaj bulunamadı ({label}).",
+    ),
+    "period_error": ("{error}\nFormats: {help}", "{error}\nÖrnek biçimler: {help}"),
     "kicker": ("Search", "Arama"),
-    "results": ("Results", "Sonuçlar"),
+    "results": ("Results {first}–{last} of {total}", "Sonuçlar {first}–{last} / {total}"),
+    "f_results": ("results", "sonuç"),
+    "f_share": ("of {total} messages", "{total} mesajın"),
+    "f_peak": ("peak · {label}", "zirve · {label}"),
+    "f_people": ("people", "kişi"),
+    "chart_title": ("Matches over time", "Zaman içinde eşleşmeler"),
+    "chart_subtitle": ("matching messages {per} · {label}", "{per} eşleşen mesaj · {label}"),
+    "average": ("avg {value}", "ort. {value}"),
+    "sort_relevance": ("by relevance", "alaka sırasıyla"),
+    "sort_newest": ("newest first", "en yeniden"),
+    "sort_oldest": ("oldest first", "en eskiden"),
+    "page": ("Page {page} of {pages}", "Sayfa {page} / {pages}"),
+    "footer": (
+        "page {page} of {pages} · {sort} · similarity ≥ {threshold} · times in {tz}",
+        "sayfa {page} / {pages} · {sort} · benzerlik ≥ {threshold} · saatler {tz}",
+    ),
+    "busy": ("Still loading the previous page.", "Önceki sayfa hâlâ yükleniyor."),
 })
+
+
+@dataclass
+class SearchResult:
+    """Every match of one search, in display order."""
+
+    rows: np.ndarray  # mirror indices
+    sims: np.ndarray
+    candidates: int  # messages searched
+    threshold: float  # semantic cut applied
+    people: int
+    x: list
+    per_bucket: np.ndarray
+    unit: str
+
+    @property
+    def total(self) -> int:
+        return len(self.rows)
+
+    @property
+    def pages(self) -> int:
+        return max(1, -(-self.total // PAGE_SIZE))
+
+
+def run_search(
+    mirror,
+    guild_id: int,
+    query: str,
+    vector,
+    *,
+    period: Period,
+    tz: str,
+    sort: str = "relevance",
+    user_id: int | None = None,
+    channel_id: int | None = None,
+    ignored: frozenset[int] = frozenset(),
+    min_similarity: float | None = None,
+) -> SearchResult | None:
+    """Scores every embedded message in scope; None when there are none."""
+    snap = mirror.snapshot()
+    mask = scope_mask(
+        snap, guild_id, period, user_id=user_id, embedded=True, include_duplicates=False
+    )
+    if channel_id is not None:
+        mask &= snap.channel_id == channel_id
+    if user_id is None and ignored:
+        mask &= ~np.isin(snap.user_id, np.fromiter(ignored, dtype=np.int64))
+    rows = np.flatnonzero(mask)
+    if len(rows) == 0:
+        return None
+    sims = similarities(snap, rows, vector)
+    threshold = min_similarity if min_similarity is not None else topic_threshold(sims)
+    hit = on_topic(mirror.corpus, rows, sims, query, threshold=threshold, all_words=True)
+
+    local = local_micros(snap.time[rows], tz)
+    buckets = make_buckets(local, period, tz)
+    per_bucket = bucket_counts(local[hit], buckets)
+
+    matched, matched_sims = rows[hit], sims[hit]
+    if sort == "relevance":
+        order = np.argsort(-matched_sims, kind="stable")
+    else:
+        order = np.argsort(snap.time[matched], kind="stable")
+        if sort == "newest":
+            order = order[::-1]
+    return SearchResult(
+        rows=matched[order],
+        sims=matched_sims[order],
+        candidates=len(rows),
+        threshold=float(threshold),
+        people=int(len(np.unique(snap.user_id[matched]))),
+        x=buckets.starts,
+        per_bucket=per_bucket,
+        unit=buckets.unit,
+    )
+
+
+class SearchPages:
+    """Renders the pages of one search. The figures and the chart are
+    the same on every page, so the chart is drawn once."""
+
+    def __init__(
+        self,
+        bot: "MarkovBot",
+        guild: discord.Guild,
+        query: str,
+        result: SearchResult,
+        *,
+        period: Period,
+        sort: str,
+        lang: str,
+        user: discord.Member | None,
+        channel: discord.TextChannel | None,
+        tz: str,
+    ) -> None:
+        self.bot = bot
+        self.guild = guild
+        self.query = query
+        self.result = result
+        self.period = period
+        self.sort = sort
+        self.lang = lang
+        self.user = user
+        self.channel = channel
+        self.tz = tz
+        self._chart: bytes | None = None
+
+    def _chart_png(self) -> bytes:
+        if self._chart is None:
+            lang, r = self.lang, self.result
+            mean = float(np.mean(r.per_bucket)) if len(r.per_bucket) else 0.0
+            self._chart = charts.area_chart(
+                r.x,
+                r.per_bucket,
+                T(lang, "chart_title"),
+                T(lang, "chart_subtitle", per=_unit(lang, r.unit, "per"), label=self.period.label),
+                average_label=T(lang, "average", value=i18n.num(lang, mean, 1 if mean < 10 else 0)),
+                lang=lang,
+                scale=poster.CHART_SCALE,
+            )
+        return self._chart
+
+    async def render(self, page: int) -> discord.File:
+        lang, r, guild = self.lang, self.result, self.guild
+        mirror = self.bot.mirror
+        snap = mirror.snapshot()
+        start = page * PAGE_SIZE
+        indices = r.rows[start : start + PAGE_SIZE]
+        page_sims = r.sims[start : start + PAGE_SIZE]
+        contents = await asyncio.to_thread(mirror.contents, indices)
+        authors = [int(snap.user_id[i]) for i in indices]
+        found = await poster.people(self.bot, guild, authors, lang)
+        quotes = [
+            poster.Quote(
+                poster.plain(content, guild, lang)[:SNIPPET_LENGTH],
+                found[author],
+                f"{poster.channel_name(guild, int(snap.channel_id[i]))}  ·  "
+                f"{i18n.fmt_date(lang, from_micros(snap.time[i]).replace(tzinfo=timezone.utc))}",
+                i18n.pct(lang, float(sim)),
+            )
+            for i, sim, content, author in zip(indices, page_sims, contents, authors)
+        ]
+
+        figures = [
+            (i18n.num(lang, r.total), T(lang, "f_results")),
+            (i18n.pct(lang, r.total / max(r.candidates, 1), 2),
+             T(lang, "f_share", total=i18n.num(lang, r.candidates))),
+        ]
+        if len(r.per_bucket) and r.per_bucket.max() > 0:
+            peak = int(np.argmax(r.per_bucket))
+            figures.append((
+                i18n.num(lang, int(r.per_bucket[peak])),
+                T(lang, "f_peak", label=_long_bucket_label(r.x[peak], r.unit, lang)),
+            ))
+        if self.user is None:
+            figures.append((i18n.num(lang, r.people), T(lang, "f_people")))
+
+        chart = await asyncio.to_thread(self._chart_png)
+        last = min(start + PAGE_SIZE, r.total)
+        card = poster.Poster(
+            "search",
+            f"{T(lang, 'kicker')}  ·  {guild.name}",
+            poster.plain(self.query, guild, lang)[:160],
+            title_style="quote",
+            subtitle=" · ".join(
+                part for part in (
+                    self.user.display_name if self.user else "",
+                    f"#{self.channel.name}" if self.channel else "",
+                    self.period.label,
+                ) if part
+            ),
+            blocks=[
+                poster.Figures(figures),
+                poster.Chart(chart),
+                poster.Quotes(
+                    T(lang, "results", first=i18n.num(lang, start + 1),
+                      last=i18n.num(lang, last), total=i18n.num(lang, r.total)),
+                    quotes,
+                    size=22,
+                ),
+            ],
+            footer=T(
+                lang, "footer",
+                page=page + 1, pages=r.pages, sort=T(lang, f"sort_{self.sort}"),
+                threshold=i18n.pct(lang, r.threshold, 1), tz=self.tz,
+            ),
+            lang=lang,
+        )
+        png = await asyncio.to_thread(poster.render, card)
+        return discord.File(io.BytesIO(png), filename=f"search-{page + 1}.png")
+
+
+class PageView(discord.ui.View):
+    """First / previous / page / next / last buttons; anyone can turn
+    the pages of a public result."""
+
+    def __init__(self, pages: SearchPages) -> None:
+        super().__init__(timeout=VIEW_TIMEOUT)
+        self.pages = pages
+        self.page = 0
+        self.message: discord.Message | None = None
+        self._lock = asyncio.Lock()
+        self.first = self._button("«", lambda: 0)
+        self.prev = self._button("‹", lambda: self.page - 1)
+        self.counter = discord.ui.Button(label="", style=discord.ButtonStyle.secondary, disabled=True)
+        self.add_item(self.counter)
+        self.next = self._button("›", lambda: self.page + 1)
+        self.last = self._button("»", lambda: self.pages.result.pages - 1)
+        self._refresh()
+
+    def _button(self, label: str, target) -> discord.ui.Button:
+        button = discord.ui.Button(label=label, style=discord.ButtonStyle.secondary)
+
+        async def callback(interaction: discord.Interaction) -> None:
+            await self._turn(interaction, target())
+
+        button.callback = callback
+        self.add_item(button)
+        return button
+
+    def _refresh(self) -> None:
+        pages = self.pages.result.pages
+        lang = self.pages.lang
+        self.counter.label = T(lang, "page", page=self.page + 1, pages=pages)
+        self.first.disabled = self.prev.disabled = self.page <= 0
+        self.next.disabled = self.last.disabled = self.page >= pages - 1
+
+    async def _turn(self, interaction: discord.Interaction, page: int) -> None:
+        if self._lock.locked():
+            await try_message(
+                interaction.response.send_message(T(self.pages.lang, "busy"), ephemeral=True),
+                "send 'search page busy' notice",
+            )
+            return
+        async with self._lock:
+            page = min(max(page, 0), self.pages.result.pages - 1)
+            try:
+                await interaction.response.defer()
+            except discord.HTTPException as exc:
+                print(f"Could not acknowledge search page button: {exc!r}")
+                return
+            file = await self.pages.render(page)
+            self.page = page
+            self._refresh()
+            await try_message(
+                interaction.edit_original_response(file=file, attachments=[], view=self),
+                "turn search page",
+            )
+
+    async def on_timeout(self) -> None:
+        # The command's interaction token lasts 15 minutes, so the buttons
+        # are removed with a regular edit of the bot's own message.
+        if self.message is None:
+            return
+        channel = self.message.channel
+        partial = channel.get_partial_message(self.message.id) if hasattr(channel, "get_partial_message") else None
+        if partial is not None:
+            await try_message(partial.edit(view=None), "remove search page buttons")
 
 
 class SearchCog(discord.Cog):
@@ -64,14 +374,45 @@ class SearchCog(discord.Cog):
         required=False,
         default=None,
     )
+    @discord.option(
+        "sort",
+        str,
+        description="Order of the results (default: relevance).",
+        choices=[
+            discord.OptionChoice("relevance", "relevance"),
+            discord.OptionChoice("newest first", "newest"),
+            discord.OptionChoice("oldest first", "oldest"),
+        ],
+        required=False,
+        default="relevance",
+    )
+    @discord.option(
+        "period",
+        str,
+        description=period_option("last 1 year"),
+        required=False,
+        default=None,
+    )
+    @discord.option(
+        "similarity",
+        float,
+        description="Minimum similarity, 0.5–1 (default: adapts to the query, at least 0.855).",
+        min_value=0.5,
+        max_value=1.0,
+        required=False,
+        default=None,
+    )
     async def search(
         self,
         ctx: discord.ApplicationContext,
         query: str,
         user: discord.Member | None,
         channel: discord.TextChannel | None,
+        sort: str,
+        period: str | None,
+        similarity: float | None,
     ) -> None:
-        if not await safe_defer(ctx, ephemeral=True):
+        if not await safe_defer(ctx):
             return
         if is_blocked(self.bot, ctx):
             await try_message(ctx.delete(), "delete deferred reply")
@@ -80,93 +421,68 @@ class SearchCog(discord.Cog):
         lang = i18n.of(self.bot, ctx)
         guild = ctx.guild
         if guild is None:
-            await try_message(
-                ctx.followup.send(T(lang, "server_only"), ephemeral=True),
-                "send 'cannot run here' notice",
-            )
+            await ephemeral_notice(ctx, T(lang, "server_only"))
             return
-
         if not self.bot.semantic.available:
-            await try_message(
-                ctx.followup.send(
-                    T(lang, "semantic_unavailable"), ephemeral=True
-                ),
-                "send 'semantic unavailable' notice",
-            )
+            await ephemeral_notice(ctx, T(lang, "semantic_unavailable"))
             return
         if not self.bot.semantic.ready:
-            await try_message(
-                ctx.followup.send(
-                    self.bot.semantic.warming_up_notice(lang), ephemeral=True
-                ),
-                "send 'semantic warming up' notice",
-            )
+            await ephemeral_notice(ctx, self.bot.semantic.warming_up_notice(lang))
+            return
+        tz = self.bot.config.display_timezone
+        try:
+            span = parse_period(period, tz, default=DEFAULT_PERIOD, lang=lang)
+        except PeriodError as exc:
+            await ephemeral_notice(ctx, T(lang, "period_error", error=exc, help=PERIOD_HELP[lang]))
             return
 
         embedder = get_embedder(self.bot.config)
         if not await embedder.available():
-            await try_message(
-                ctx.followup.send(T(lang, "embedder_missing"), ephemeral=True),
-                "send 'embedder unavailable' notice",
-            )
+            await ephemeral_notice(ctx, T(lang, "embedder_missing"))
             return
 
+        sort = sort if sort in SORTS else "relevance"
         print(
             f"{ctx.author.name} searches {guild.name} for query {query}"
             f" (user {user.display_name if user else '<any>'},"
-            f" channel {channel.name if channel else '<any>'})"
+            f" channel {channel.name if channel else '<any>'},"
+            f" {span.label}, {sort})"
         )
 
-        query_vec = await embedder.encode_query(query)
-        rows = await self.bot.semantic.search(
+        vector = await embedder.encode_query(query)
+        ignored = frozenset(int(u) for u in self.bot.config.semantic_ignored_user_ids)
+        result = await asyncio.to_thread(
+            run_search,
+            self.bot.mirror,
             guild.id,
-            query_vec,
+            query,
+            vector,
+            period=span,
+            tz=tz,
+            sort=sort,
             user_id=user.id if user else None,
             channel_id=channel.id if channel else None,
-            limit=8,
+            ignored=ignored,
+            min_similarity=similarity,
         )
-
-        if not rows:
-            await try_message(
-                ctx.followup.send(T(lang, "no_embeddings"), ephemeral=True),
-                "send 'no embeddings' notice",
-            )
+        if result is None:
+            await ephemeral_notice(ctx, T(lang, "no_embeddings", label=span.label))
+            return
+        if result.total == 0:
+            await ephemeral_notice(ctx, T(lang, "no_matches", label=span.label))
             return
 
-        hits = [
-            row for row in rows if row[5] >= SIMILARITY_THRESHOLD
-        ]
-        if not hits:
-            await try_message(
-                ctx.followup.send(T(lang, "no_matches"), ephemeral=True),
-                "send 'no matches' notice",
-            )
-            return
-
-        hits = hits[:MAX_RESULTS]
-        found = await poster.people(self.bot, guild, [row[2] for row in hits], lang)
-        quotes = [
-            poster.Quote(
-                poster.plain(content, guild, lang)[:SNIPPET_LENGTH * 2],
-                found[user_id],
-                f"{poster.channel_name(guild, channel_id)}  ·  "
-                f"{i18n.fmt_date(lang, when.replace(tzinfo=timezone.utc))}",
-                i18n.pct(lang, sim),
-            )
-            for message_id, channel_id, user_id, content, when, sim in hits
-        ]
-        card = poster.Poster(
-            "search",
-            f"{T(lang, 'kicker')}  ·  {guild.name}",
-            poster.plain(query, guild, lang)[:160],
-            title_style="quote",
-            subtitle=" · ".join(
-                part for part in (
-                    user.display_name if user else "",
-                    f"#{channel.name}" if channel else "",
-                ) if part
-            ),
-            blocks=[poster.Quotes(T(lang, "results"), quotes)],
-            lang=lang,
+        pages = SearchPages(
+            self.bot, guild, query, result,
+            period=span, sort=sort, lang=lang, user=user, channel=channel, tz=tz,
         )
-        await poster.send(ctx, card, "send search results", followup=True, ephemeral=True)
+        file = await pages.render(0)
+        view = PageView(pages) if result.pages > 1 else None
+        kwargs = {"view": view} if view is not None else {}
+        try:
+            message = await ctx.edit(content=None, embed=None, file=file, **kwargs)
+        except discord.HTTPException as exc:
+            print(f"Could not send search results: {exc}")
+            return
+        if view is not None and isinstance(message, discord.Message):
+            view.message = message

@@ -350,6 +350,15 @@ class PageView(discord.ui.View):
                 "turn search page",
             )
 
+    # The HTTP API (api_commands) shows the pages in its client, which
+    # asks for each page itself instead of clicking the buttons.
+    @property
+    def page_count(self) -> int:
+        return self.pages.result.pages
+
+    async def render_page(self, page: int) -> discord.File:
+        return await self.pages.render(min(max(page, 0), self.page_count - 1))
+
     async def on_timeout(self) -> None:
         # The command's interaction token lasts 15 minutes, so the buttons
         # are removed with a regular edit of the bot's own message.

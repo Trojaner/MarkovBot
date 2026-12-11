@@ -258,6 +258,21 @@ async def _job(request: web.Request) -> web.Response:
     return web.json_response(job.to_json())
 
 
+async def _job_page(request: web.Request) -> web.Response:
+    """One page of a paged answer (/search), rendered on request."""
+    try:
+        number = int(request.match_info["page"])
+    except ValueError:
+        return web.json_response({"error": "page must be a number"}, status=400)
+    try:
+        result = await api_commands.page(
+            request.match_info["job_id"], request.match_info["message_id"], number
+        )
+    except api_commands.NoPage as error:
+        return web.json_response({"error": str(error)}, status=404)
+    return web.json_response(result)
+
+
 async def _guess_round(request: web.Request) -> web.Response:
     """A solo /guess round: a real message and four possible authors."""
     bot: MarkovBot = request.app[BOT_KEY]
@@ -313,6 +328,7 @@ def create_app(bot: "MarkovBot", key: str) -> web.Application:
     app.router.add_get("/api/commands", _commands)
     app.router.add_post("/api/commands/{name}", _run_command)
     app.router.add_get("/api/jobs/{job_id}", _job)
+    app.router.add_get("/api/jobs/{job_id}/messages/{message_id}/pages/{page}", _job_page)
     app.router.add_post("/api/guess", _guess_round)
     app.router.add_post("/api/guess/{round_id}", _guess_answer)
     return app

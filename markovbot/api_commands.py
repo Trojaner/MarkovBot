@@ -63,6 +63,8 @@ class CapturedMessage:
     files: list[dict] = field(default_factory=list)
     ephemeral: bool = False
     deleted: bool = False
+    # A view with pages (/search) that the client turns through ``page``.
+    view: Any = None
 
     def apply(
         self,
@@ -72,7 +74,10 @@ class CapturedMessage:
         file: Any = ...,
         files: Any = ...,
         attachments: Any = ...,
+        view: Any = ...,
     ) -> None:
+        if view is not ...:
+            self.view = view
         if content is not ...:
             self.content = None if content is None else str(content)
         if embed is not ...:
@@ -88,12 +93,17 @@ class CapturedMessage:
             self.files = [_file(f) for f in new_files]
 
     async def edit(self, content: Any = ..., *, embed: Any = ..., embeds: Any = ...,
-                   file: Any = ..., files: Any = ..., attachments: Any = ..., **_: Any) -> "CapturedMessage":
-        self.apply(content, embed, embeds, file, files, attachments)
+                   file: Any = ..., files: Any = ..., attachments: Any = ..., view: Any = ...,
+                   **_: Any) -> "CapturedMessage":
+        self.apply(content, embed, embeds, file, files, attachments, view)
         return self
 
     async def delete(self, **_: Any) -> None:
         self.deleted = True
+
+    @property
+    def page_count(self) -> int:
+        return int(getattr(self.view, "page_count", 1) or 1)
 
     def to_json(self) -> dict:
         return {
@@ -102,6 +112,7 @@ class CapturedMessage:
             "embeds": self.embeds,
             "files": self.files,
             "ephemeral": self.ephemeral,
+            "pages": self.page_count,
         }
 
 
@@ -143,8 +154,8 @@ class Capture:
         }
 
 
-def _send_kwargs(content: Any, embed: Any, embeds: Any, file: Any, files: Any) -> dict:
-    return {"content": content, "embed": embed, "embeds": embeds, "file": file, "files": files}
+def _send_kwargs(content: Any, embed: Any, embeds: Any, file: Any, files: Any, view: Any = ...) -> dict:
+    return {"content": content, "embed": embed, "embeds": embeds, "file": file, "files": files, "view": view}
 
 
 # Channel methods that write to Discord and have no captured equivalent.
@@ -213,10 +224,11 @@ class CaptureContext:
         self._ephemeral = ephemeral
 
     async def edit(self, content: Any = ..., *, embed: Any = ..., embeds: Any = ...,
-                   file: Any = ..., files: Any = ..., attachments: Any = ..., **_: Any) -> CapturedMessage:
+                   file: Any = ..., files: Any = ..., attachments: Any = ..., view: Any = ...,
+                   **_: Any) -> CapturedMessage:
         if self._original is None or self._original.deleted:
             self._original = self.capture.add(ephemeral=self._ephemeral)
-        self._original.apply(content, embed, embeds, file, files, attachments)
+        self._original.apply(content, embed, embeds, file, files, attachments, view)
         return self._original
 
     async def respond(self, content: Any = None, *, embed: Any = ..., embeds: Any = ...,
@@ -439,3 +451,28 @@ async def run(bot: "MarkovBot", name: str, channel_id: int, user_id: int,
     except Exception:
         pass  # recorded by finished()
     return job
+
+
+class NoPage(LookupError):
+    pass
+
+
+async def page(job_id: str, message_id: str, number: int) -> dict:
+    """Page ``number`` (from 0) of a paged answer, such as /search's, as
+    the client would see it after turning to it; the first page is the
+    job's own message."""
+    job = JOBS.get(job_id)
+    if job is None:
+        raise NoPage("unknown or expired job; run the command again")
+    message = next((m for m in job.capture.messages if str(m.id) == message_id and not m.deleted), None)
+    if message is None or not hasattr(message.view, "render_page"):
+        raise NoPage("that message has no pages")
+    count = message.page_count
+    if not 0 <= number < count:
+        raise NoPage(f"page must be between 0 and {count - 1}")
+    token = API_CALL.set(job.capture)
+    try:
+        file = await message.view.render_page(number)
+    finally:
+        API_CALL.reset(token)
+    return {"page": number, "pages": count, "file": _file(file)}

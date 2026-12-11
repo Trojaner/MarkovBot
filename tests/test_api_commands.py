@@ -297,3 +297,45 @@ def test_catalog_and_run_respect_option_ranges():
         return job.to_json()
 
     assert [m["content"] for m in run(go())["messages"]] == ["45"]
+
+
+class Pager:
+    page_count = 3
+
+    async def render_page(self, page):
+        if API_CALL.get() is None:
+            raise AssertionError("pages must render under the API guard")
+        return discord.File(io.BytesIO(f"page {page}".encode()), filename=f"search-{page + 1}.png")
+
+
+@discord.slash_command(name="paged", description="Paged")
+async def paged(ctx):
+    await ctx.defer()
+    await ctx.edit(file=discord.File(io.BytesIO(b"page 0"), filename="search-1.png"), view=Pager())
+
+
+def test_paged_answers_render_each_page_on_request():
+    import base64
+
+    bot = fake_bot(paged)
+
+    async def go():
+        job = await api_commands.run(bot, "paged", 20, 30, {}, CONTEXT)
+        [message] = job.to_json()["messages"]
+        assert message["pages"] == 3
+        second = await api_commands.page(job.id, message["id"], 1)
+        with pytest.raises(api_commands.NoPage):
+            await api_commands.page(job.id, message["id"], 3)
+        with pytest.raises(api_commands.NoPage):
+            await api_commands.page("missing", message["id"], 0)
+        return second
+
+    second = run(go())
+    assert second["pages"] == 3 and second["file"]["filename"] == "search-2.png"
+    assert base64.b64decode(second["file"]["data"]) == b"page 1"
+
+
+def test_answers_without_a_pager_have_one_page():
+    bot = fake_bot(count)
+    job = run(api_commands.run(bot, "count", 20, 30, {}, CONTEXT))
+    assert job.to_json()["messages"][0]["pages"] == 1

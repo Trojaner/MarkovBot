@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import discord
 import numpy as np
 
-from . import embeds, i18n
+from . import embeds, i18n, people
 from .i18n import Strings
 from .insights import poster
 from .markov.generator import cache_loading_notice
@@ -66,21 +66,7 @@ T = Strings({
 async def lookup(bot: "MarkovBot", guild: discord.Guild, user_id: int):
     """The server member, else the user, for an id; None when Discord
     does not know it."""
-    member = guild.get_member(user_id)
-    if member is None:
-        try:
-            member = await guild.fetch_member(user_id)
-        except discord.HTTPException:
-            member = None
-    if member is not None:
-        return member
-    user = bot.get_user(user_id)
-    if user is None:
-        try:
-            user = await bot.fetch_user(user_id)
-        except discord.HTTPException:
-            return None
-    return user
+    return await people.lookup(bot, guild, user_id)
 
 
 async def display_name(

@@ -378,9 +378,7 @@ class InsightsCog(discord.Cog):
 
     async def _names(self, guild: discord.Guild, user_ids, lang: str = "en") -> dict[int, str]:
         """Display names, or @usernames for names a card cannot draw."""
-        ids = list(dict.fromkeys(int(u) for u in user_ids))
-        found = await asyncio.gather(*(poster.identity(self.bot, guild, u, lang) for u in ids))
-        return {u: poster.readable(name, handle) for u, (name, handle) in zip(ids, found)}
+        return await poster.readable_names(self.bot, guild, user_ids, lang)
 
     # ------------------------------------------------------------ wrapped
 

@@ -146,8 +146,7 @@ async def _profile_card(
     if profile.twin:
         wanted.append(profile.twin[0])
     wanted = list(dict.fromkeys(wanted))
-    resolved = await asyncio.gather(*(poster.identity(bot, guild, u) for u in wanted))
-    names = {u: poster.readable(name, handle) for u, (name, handle) in zip(wanted, resolved)}
+    names = await poster.readable_names(bot, guild, wanted)
     channel_names = {}
     for channel_id, _ in profile.channels:
         channel = guild.get_channel_or_thread(channel_id)

@@ -532,6 +532,9 @@ def _race(c: Canvas, block: Race, x: float, y: float, w: float) -> float:
     def ly(value: float) -> float:
         return (value - top + pad) * ss
 
+    if c.image.height <= 2:
+        # The measuring pass only needs the height.
+        return bottom + 32
     lead = series[0]
     n = len(lead.values)
     area = [(lx(px(i, n)), ly(py(v))) for i, v in enumerate(lead.values)]
@@ -640,42 +643,32 @@ async def _avatar_bytes(bot: Any, guild: Any, user_id: int) -> bytes | None:
     """The server avatar for members; otherwise the account's global
     avatar, which Discord serves without a shared server (users who left,
     and every user of a server the bot is not in, such as API servers)."""
-    owner = guild.get_member(user_id)
-    if owner is None:
-        try:
-            owner = await guild.fetch_member(user_id)
-        except Exception:
-            owner = None
-    if owner is None:
-        owner = bot.get_user(user_id)
-    if owner is None:
-        try:
-            owner = await bot.fetch_user(user_id)
-        except Exception:
-            return None
-    try:
-        return await owner.display_avatar.with_size(128).read()
-    except Exception:
-        return None
+    from .. import people as lookups
+
+    return await lookups.avatar(await lookups.lookup(bot, guild, user_id))
 
 
 async def people(
     bot: "MarkovBot", guild: Any, user_ids, lang: str = "en", *, avatars: bool = True
 ) -> dict[int, Person]:
     """Display names, usernames (and avatars) for the users a poster
-    shows."""
+    shows, looked up together."""
+    from .. import people as lookups
+    from ..games import T as GAMES
 
     ids = list(dict.fromkeys(int(u) for u in user_ids))
-
-    async def one(user_id: int) -> Person:
-        (name, user_handle), avatar = await asyncio.gather(
-            identity(bot, guild, user_id, lang),
-            _avatar_bytes(bot, guild, user_id) if avatars else asyncio.sleep(0),
-        )
-        return Person(name, avatar or None, user_handle)
-
-    found = await asyncio.gather(*(one(u) for u in ids))
-    return dict(zip(ids, found))
+    found = await lookups.lookup_many(bot, guild, ids)
+    images = await asyncio.gather(
+        *(lookups.avatar(found[u]) if avatars else asyncio.sleep(0) for u in ids)
+    )
+    result: dict[int, Person] = {}
+    for user_id, image in zip(ids, images):
+        who = found[user_id]
+        if who is None:
+            result[user_id] = Person(GAMES(lang, "unknown_user", id=user_id))
+        else:
+            result[user_id] = Person(who.display_name, image or None, handle_of(who))
+    return result
 
 
 async def member_person(member: Any) -> Person:
@@ -701,12 +694,20 @@ def handle_of(user: Any) -> str:
     return f"{name}#{tag}" if name and tag not in ("", "0", "0000") else name
 
 
+async def readable_names(bot: Any, guild: Any, user_ids, lang: str = "en") -> dict[int, str]:
+    """Display names, or @usernames for names a card cannot draw, looked
+    up together."""
+    found = await people(bot, guild, user_ids, lang, avatars=False)
+    return {u: readable(p.name, p.handle) for u, p in found.items()}
+
+
 async def identity(bot: Any, guild: Any, user_id: int, lang: str = "en") -> tuple[str, str]:
     """A user's display name (their server nickname where they have one)
     and username."""
-    from ..games import T as GAMES, lookup
+    from .. import people as lookups
+    from ..games import T as GAMES
 
-    found = await lookup(bot, guild, user_id)
+    found = await lookups.lookup(bot, guild, user_id)
     if found is None:
         return GAMES(lang, "unknown_user", id=user_id), ""
     return found.display_name, handle_of(found)

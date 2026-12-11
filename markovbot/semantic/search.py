@@ -300,7 +300,7 @@ class PageView(discord.ui.View):
         self.add_item(self.counter)
         self.next = self._button("›", lambda: self.page + 1)
         self.last = self._button("»", lambda: self.pages.result.pages - 1)
-        self._refresh()
+        self._sync_buttons()
 
     def _button(self, label: str, target) -> discord.ui.Button:
         button = discord.ui.Button(label=label, style=discord.ButtonStyle.secondary)
@@ -312,7 +312,7 @@ class PageView(discord.ui.View):
         self.add_item(button)
         return button
 
-    def _refresh(self) -> None:
+    def _sync_buttons(self) -> None:
         pages = self.pages.result.pages
         lang = self.pages.lang
         self.counter.label = T(lang, "page", page=self.page + 1, pages=pages)
@@ -335,7 +335,7 @@ class PageView(discord.ui.View):
                 return
             file = await self.pages.render(page)
             self.page = page
-            self._refresh()
+            self._sync_buttons()
             await try_message(
                 interaction.edit_original_response(file=file, attachments=[], view=self),
                 "turn search page",

@@ -131,7 +131,7 @@ class Config:
         blocked = frozenset(
             user_id.strip()
             for user_id in os.environ.get(
-                "BLOCKED_USER_IDS", "349272550075006988"
+                "BLOCKED_USER_IDS", ""
             ).split(",")
             if user_id.strip()
         )

@@ -188,14 +188,16 @@ Run `/embed` (bot owner only) to embed all imported messages. Texts are batched 
 
 ### Games and insights
 
-Every command that answers a question (`/stats`, `/activity`, `/wrapped`, `/trend`, `/trends`, `/compare`, `/similar`,
-`/on-this-day`, `/search`, `/whosaidit`, `/soulmate`, `/altdetector`, `/topics`, `/guess-leaderboard`) replies with an
-image card in one typographic style (serif display type for titles, quotes and figures, avatars, meters, its chart)
+Every command that answers a question (`/stats`, `/activity`, `/wrapped`, `/leaderboard`, `/trend`, `/trends`, `/compare`,
+`/similar`, `/on-this-day`, `/search`, `/whosaidit`, `/soulmate`, `/altdetector`, `/topics`, `/guess-leaderboard`) replies
+with an image card in one typographic style (serif display type for titles, quotes and figures, avatars, meters, its chart)
 instead of an embed, so the HTTP API returns the same image the server sees. Cards have no clickable mentions or jump
-links.
+links. Names and text in any script show as typed, with symbols, math letters and emoji (as Twemoji, like Discord); each
+person's @username stands next to their name, and in place of a name made only of invisible characters.
 
 - `/guess` — shows a real message; everyone has 30 seconds to pick its author from four buttons (decoys are the people with the most similar writing style). `/guess-leaderboard` shows the top players.
 - `/wrapped [user] [period]` — a recap: message count and rank, active days and longest streak, peak hours and days, top channels and topics, signature words and phrases, most repeated message, style twin and first message, with an activity chart. Without a user it recaps the whole server (top talkers, busiest day, words of the period). Defaults to this year.
+- `/leaderboard [period] [channel]` — the ten people with the most messages in the server or one channel, with a chart of each one's running total over time labelled with their avatar and name, their counts and share of all messages. Defaults to all time.
 - `/activity <user> [period]` — an image card of when a user talks: volume over time split into eras, a weekday × hour heatmap with an hourly profile, conversation habits (reply speed, openers and closers, sessions, burstiness, who they talk with most) and a 24-hour clock of their day against the server's. Defaults to all time.
 - `/trend <topic> [user] [period]` — how much the server talks about a topic over time, as a share of messages, plus who talks about it most (and how much more than average), with a chart of the server and the top people (or the chosen user).
 - `/trends [user] [period]` — the main topics of a period and whether each is rising, fading or steady, with a chart of their shares over time. Defaults to the last 12 months.

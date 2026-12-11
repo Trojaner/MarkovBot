@@ -22,7 +22,8 @@ _FONTS_READY = False
 
 
 def _fonts() -> None:
-    """Use the cards' faces: Inter for text, Instrument Serif for titles."""
+    """Use the cards' faces: Inter for text, Instrument Serif for titles,
+    with the cards' fallback faces for characters Inter lacks."""
     global _FONTS_READY
     if _FONTS_READY:
         return
@@ -34,7 +35,9 @@ def _fonts() -> None:
     fonts = Path(__file__).resolve().parent.parent / "assets" / "fonts"
     for name in ("Inter.ttf", "InstrumentSerif-Regular.ttf"):
         font_manager.fontManager.addfont(str(fonts / name))
-    matplotlib.rcParams["font.family"] = ["Inter", "DejaVu Sans"]
+    from .glyphs import matplotlib_families
+
+    matplotlib.rcParams["font.family"] = ["Inter", *matplotlib_families(), "DejaVu Sans"]
     _FONTS_READY = True
 
 

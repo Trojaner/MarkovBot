@@ -15,6 +15,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from .. import i18n
+from . import glyphs
 from ..i18n import Strings
 from .profile import Profile
 
@@ -155,28 +156,19 @@ def _font(family: str, size: float, weight: int = 400) -> ImageFont.FreeTypeFont
     return font
 
 
-@lru_cache(maxsize=8)
-def _coverage(family: str) -> frozenset[int]:
-    from fontTools.ttLib import TTFont
-
-    name = {
-        "serif": "InstrumentSerif-Regular.ttf",
-        "serif-italic": "InstrumentSerif-Italic.ttf",
-        "mono": "JetBrainsMono.ttf",
-    }.get(family, "Inter.ttf")
-    return frozenset(TTFont(str(FONTS / name)).getBestCmap())
+def clean(text: str, family: str = "sans") -> str:
+    """Drop what no face can draw (controls, private use, glyphs missing
+    from every fallback) so no tofu boxes appear; custom emoji become
+    :name:."""
+    return glyphs.clean(_CUSTOM_EMOJI.sub(r":\1:", text), family)
 
 
 _CUSTOM_EMOJI = re.compile(r"<a?:(\w+):\d+>")
-
-
-def clean(text: str, family: str = "sans") -> str:
-    """Drop what the face cannot draw (emoji, other scripts) so no tofu
-    boxes appear; custom emoji become :name:."""
-    text = _CUSTOM_EMOJI.sub(r":\1:", text)
-    cover = _coverage(family)
-    out = "".join(ch for ch in text if ord(ch) in cover or ch in " \n")
-    return " ".join(out.split())
+# Emoji are drawn this much larger than the font size, sitting this far
+# below the baseline, with this much space after them (in ems).
+EMOJI_SCALE = 1.08
+EMOJI_DROP = 0.13
+EMOJI_GAP = 0.06
 
 
 # --------------------------------------------------------------- canvas
@@ -215,6 +207,8 @@ class Canvas:
         font = _font(family, size, weight)
         text = clean(text, family)
         x, y = xy
+        if not glyphs.only_primary(text, family):
+            return self._mixed(x, y, text, family, size, fill, weight, anchor, tracking)
         if tracking:
             width = self.measure(text, family, size, weight=weight, tracking=tracking)
             if anchor[0] == "r":
@@ -229,9 +223,68 @@ class Canvas:
         self.draw.text((self.s(x), self.s(y)), text, font=font, fill=fill, anchor=anchor)
         return font.getlength(text) / SCALE
 
+    def _pieces(self, text: str, family: str, size: float, weight: int, tracking: float):
+        """(face file or "" for an emoji, text or emoji file, width) per
+        piece; with tracking every character is its own piece."""
+        pieces = []
+        for face, value in glyphs.runs(text, family):
+            parts = [value] if not tracking or not face else list(value)
+            for part in parts:
+                pieces.append((face, part, self._piece_width(face, part, family, size, weight)))
+        return pieces
+
+    def _piece_width(self, face: str, value: str, family: str, size: float, weight: int) -> float:
+        if not face:
+            return size * (EMOJI_SCALE + EMOJI_GAP)
+        return self._face(face, family, size, weight).getlength(value) / SCALE
+
+    def _face(self, face: str, family: str, size: float, weight: int) -> ImageFont.FreeTypeFont:
+        if face == glyphs.chain(family)[0]:
+            return _font(family, size, weight)
+        return glyphs.fallback_font(face, round(size * SCALE))
+
+    def _mixed(self, x, y, text, family, size, fill, weight, anchor, tracking) -> float:
+        """Text that needs fallback faces or emoji, drawn piece by piece on
+        the family's baseline."""
+        pieces = self._pieces(text, family, size, weight, tracking)
+        width = sum(w for _, _, w in pieces) + tracking * max(len(pieces) - 1, 0)
+        if anchor[0] == "r":
+            x -= width
+        elif anchor[0] == "m":
+            x -= width / 2
+        ascent, descent = (v / SCALE for v in _font(family, size, weight).getmetrics())
+        baseline = {
+            "a": y + ascent,
+            "t": y + ascent,
+            "m": y + (ascent - descent) / 2,
+            "d": y - descent,
+            "b": y - descent,
+        }.get(anchor[1], y)
+        cursor = x
+        for face, value, w in pieces:
+            if face:
+                font = self._face(face, family, size, weight)
+                self.draw.text((self.s(cursor), self.s(baseline)), value, font=font, fill=fill, anchor="ls")
+            else:
+                self._emoji(value, cursor, baseline, size)
+            cursor += w + tracking
+        return width
+
+    def _emoji(self, name: str, x: float, baseline: float, size: float) -> None:
+        px = max(1, self.s(size * EMOJI_SCALE))
+        try:
+            image = glyphs.emoji_image(name).resize((px, px), Image.LANCZOS)
+        except Exception:
+            return
+        top = baseline + size * EMOJI_DROP - size * EMOJI_SCALE
+        self.image.paste(image, (self.s(x + size * EMOJI_GAP / 2), self.s(top)), image)
+
     def measure(self, text: str, family: str = "sans", size: float = 15, *, weight: int = 400, tracking: float = 0.0) -> float:
         font = _font(family, size, weight)
         text = clean(text, family)
+        if not glyphs.only_primary(text, family):
+            pieces = self._pieces(text, family, size, weight, tracking)
+            return sum(w for _, _, w in pieces) + tracking * max(len(pieces) - 1, 0)
         return font.getlength(text) / SCALE + tracking * max(len(text) - 1, 0)
 
     def fit(self, text: str, width: float, family: str = "sans", size: float = 15, *, weight: int = 400) -> str:

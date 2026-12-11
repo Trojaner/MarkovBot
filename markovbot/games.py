@@ -63,9 +63,9 @@ T = Strings({
 })
 
 
-async def display_name(
-    bot: "MarkovBot", guild: discord.Guild, user_id: int, lang: str = i18n.DEFAULT
-) -> str:
+async def lookup(bot: "MarkovBot", guild: discord.Guild, user_id: int):
+    """The server member, else the user, for an id; None when Discord
+    does not know it."""
     member = guild.get_member(user_id)
     if member is None:
         try:
@@ -73,14 +73,21 @@ async def display_name(
         except discord.HTTPException:
             member = None
     if member is not None:
-        return member.display_name
+        return member
     user = bot.get_user(user_id)
     if user is None:
         try:
             user = await bot.fetch_user(user_id)
         except discord.HTTPException:
-            return T(lang, "unknown_user", id=user_id)
-    return user.display_name
+            return None
+    return user
+
+
+async def display_name(
+    bot: "MarkovBot", guild: discord.Guild, user_id: int, lang: str = i18n.DEFAULT
+) -> str:
+    found = await lookup(bot, guild, user_id)
+    return found.display_name if found is not None else T(lang, "unknown_user", id=user_id)
 
 
 class GuessView(discord.ui.View):

@@ -1,5 +1,5 @@
-"""Insight commands over the local mirror: /wrapped, /activity, /trend,
-/trends, /compare, /similar and /on-this-day. Heavy work runs in worker threads;
+"""Insight commands over the local mirror: /wrapped, /leaderboard,
+/activity, /trend, /trends, /compare, /similar and /on-this-day. Heavy work runs in worker threads;
 each answers with a typographic card (poster.py) that includes its chart."""
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ import discord
 import numpy as np
 
 from .. import i18n
-from ..games import display_name
 from ..i18n import Strings
 from ..markov.generator import (
     MAX_ORDER,
@@ -46,7 +45,8 @@ from .data import (
     similarities,
 )
 from .periods import Period, PeriodError, parse_period
-from .theme import FALL, MUTED, RISE
+from . import leaderboard as board_data
+from .theme import FALL, MUTED, RISE, SERIES_10
 
 if TYPE_CHECKING:
     from ..bot import MarkovBot
@@ -179,6 +179,14 @@ T = Strings({
     "both_talk": ("Both talk about", "İkisinin de konusu"),
     "closest_messages": ("Closest messages", "En yakın mesajlar"),
     "otd_kicker": ("On this day", "Bu tarihte"),
+    # /leaderboard
+    "leaderboard_kicker": ("Leaderboard", "Liderlik tablosu"),
+    "no_messages_channel": ("No messages in #{channel} for {label}.", "Bu dönemde ({label}) #{channel} kanalında hiç mesaj yok."),
+    "f_top_share": ("written by the top {count}", "ilk {count} kişinin yazdığı"),
+    "race_title": ("Messages over time", "Zaman içinde mesajlar"),
+    "race_subtitle": ("Running total of each person's messages · {label}", "Herkesin mesajlarının birikimli toplamı · {label}"),
+    "top_people": ("Most messages", "En çok mesaj"),
+    "leader_note": ("{share} of all messages", "tüm mesajların {share} kadarı"),
 })
 
 
@@ -200,6 +208,16 @@ def _bucket_label(start: datetime, unit: str, lang: str = "en") -> str:
             return i18n.fmt_date(lang, start, "month")
         return i18n.month_name(lang, start.month, short=True)
     return i18n.fmt_date(lang, start, "day_month")
+
+
+def _tick_label(start: datetime, unit: str, with_year: bool, lang: str) -> str:
+    """A time axis label: day and month, month, or quarter, with the year
+    where ``with_year`` asks for it."""
+    if unit == "quarter":
+        return T(lang, "quarter", q=(start.month - 1) // 3 + 1, year=start.year)
+    if unit == "month":
+        return i18n.fmt_date(lang, start, "month") if with_year else i18n.month_name(lang, start.month, short=True)
+    return i18n.fmt_date(lang, start, "day" if with_year else "day_month")
 
 
 def _long_bucket_label(start: datetime, unit: str, lang: str) -> str:
@@ -261,6 +279,56 @@ def _activity(snap, rows: np.ndarray, period: Period, tz: str) -> Activity:
     )
 
 
+def leaderboard_card(
+    board, found: dict, guild_name: str, channel_name: str | None, span: Period, lang: str, tz: str
+) -> poster.Poster:
+    """The /leaderboard answer: totals, everyone's running total over
+    time and the ranking, its rows coloured like their lines."""
+    num = lambda n: i18n.num(lang, n)  # noqa: E731
+    colors = [SERIES_10[i % len(SERIES_10)] for i in range(len(board.leaders))]
+    top_total = sum(n for _, n in board.leaders)
+    best = board.leaders[0][1]
+    rows = [
+        poster.Row(
+            found[u].name,
+            num(n),
+            n / best,
+            note=T(lang, "leader_note", share=i18n.pct(lang, n / board.total, 1)),
+            person=found[u],
+            color=colors[i],
+        )
+        for i, (u, n) in enumerate(board.leaders)
+    ]
+    half = (len(rows) + 1) // 2
+    race = poster.Race(
+        T(lang, "race_title"),
+        T(lang, "race_subtitle", label=span.label),
+        [poster.Series(found[u], line.tolist(), colors[i]) for i, ((u, _), line) in enumerate(zip(board.leaders, board.lines))],
+        board_data.ticks(board, lambda start, unit, year: _tick_label(start, unit, year, lang)),
+        lang=lang,
+    )
+    return poster.Poster(
+        "leaderboard",
+        f"{T(lang, 'leaderboard_kicker')}  ·  {guild_name}",
+        f"#{channel_name}" if channel_name else guild_name,
+        subtitle=span.label,
+        blocks=[
+            poster.Figures([
+                (num(board.total), T(lang, "f_messages")),
+                (num(board.people), T(lang, "f_people")),
+                (i18n.pct(lang, top_total / board.total), T(lang, "f_top_share", count=len(board.leaders))),
+            ]),
+            race,
+            poster.Columns([
+                [poster.Ranking(T(lang, "top_people"), rows[:half])],
+                [poster.Ranking(" ", rows[half:], start=half + 1)],
+            ] if len(rows) > 5 else [[poster.Ranking(T(lang, "top_people"), rows)]]),
+        ],
+        footer=T(lang, "times_in", tz=tz),
+        lang=lang,
+    )
+
+
 class InsightsCog(discord.Cog):
     def __init__(self, bot: "MarkovBot") -> None:
         self.bot = bot
@@ -309,9 +377,10 @@ class InsightsCog(discord.Cog):
             return None
 
     async def _names(self, guild: discord.Guild, user_ids, lang: str = "en") -> dict[int, str]:
+        """Display names, or @usernames for names a card cannot draw."""
         ids = list(dict.fromkeys(int(u) for u in user_ids))
-        names = await asyncio.gather(*(display_name(self.bot, guild, u, lang) for u in ids))
-        return dict(zip(ids, names))
+        found = await asyncio.gather(*(poster.identity(self.bot, guild, u, lang) for u in ids))
+        return {u: poster.readable(name, handle) for u, (name, handle) in zip(ids, found)}
 
     # ------------------------------------------------------------ wrapped
 
@@ -501,6 +570,37 @@ class InsightsCog(discord.Cog):
         )
         await poster.send(ctx, card, "send wrapped")
 
+    # -------------------------------------------------------- leaderboard
+
+    @discord.slash_command(name="leaderboard", description="Who sends the most messages, and their messages over time")
+    @discord.option("period", str, description=period_option("all time"), required=False, default=None)
+    @discord.option("channel", discord.TextChannel, description="Only this channel.", required=False, default=None)
+    async def leaderboard(
+        self, ctx: discord.ApplicationContext, period: str | None, channel: discord.TextChannel | None
+    ) -> None:
+        if not await self._start(ctx):
+            return
+        lang = i18n.of(self.bot, ctx)
+        span = await self._period(ctx, period, "all")
+        if span is None:
+            return
+        guild = ctx.guild
+        board = await asyncio.to_thread(
+            board_data.compute, self.bot.mirror.snapshot(), guild.id, channel.id if channel else None, span, self.tz
+        )
+        if board is None:
+            if channel is not None:
+                await ephemeral_notice(ctx, T(lang, "no_messages_channel", channel=channel.name, label=span.label))
+            else:
+                await ephemeral_notice(ctx, T(lang, "no_messages_period", label=span.label))
+            return
+        found = await poster.people(self.bot, guild, [u for u, _ in board.leaders], lang)
+        card = leaderboard_card(
+            board, found, guild.name, channel.name if channel else None, span, lang, self.tz
+        )
+        await poster.send(ctx, card, "send leaderboard")
+        print(f"{ctx.author.name} runs /leaderboard in {guild.name} ({channel.name if channel else '<all channels>'}, {span.label})")
+
     def _when(self, idx: int) -> datetime:
         """A mirror row's time in the display time zone."""
         snap = self.bot.mirror.snapshot()
@@ -533,7 +633,7 @@ class InsightsCog(discord.Cog):
         png = await asyncio.to_thread(
             activity_card.render,
             result,
-            display_name=user.display_name,
+            display_name=poster.readable(user.display_name, poster.handle_of(user)),
             guild_name=ctx.guild.name,
             names=names,
             avatar=avatar,

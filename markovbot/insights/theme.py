@@ -39,3 +39,9 @@ SERIES = (
     "#1C8AD0",  # blue
     "#C56A1F",  # orange
 )
+
+# Two more for charts with ten series (/leaderboard), after the eight above.
+SERIES_10 = SERIES + (
+    "#169C9C",  # teal
+    "#9A9F2A",  # olive
+)

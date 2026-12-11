@@ -12,9 +12,8 @@ from typing import TYPE_CHECKING
 import discord
 
 from .. import embeds, i18n
-from ..games import display_name
 from ..i18n import Strings
-from ..insights import card
+from ..insights import card, poster
 from ..insights.profile import ProfileEngine
 from ..markov import generator
 from ..util import try_message
@@ -147,8 +146,8 @@ async def _profile_card(
     if profile.twin:
         wanted.append(profile.twin[0])
     wanted = list(dict.fromkeys(wanted))
-    resolved = await asyncio.gather(*(display_name(bot, guild, u) for u in wanted))
-    names = dict(zip(wanted, resolved))
+    resolved = await asyncio.gather(*(poster.identity(bot, guild, u) for u in wanted))
+    names = {u: poster.readable(name, handle) for u, (name, handle) in zip(wanted, resolved)}
     channel_names = {}
     for channel_id, _ in profile.channels:
         channel = guild.get_channel_or_thread(channel_id)
@@ -162,7 +161,7 @@ async def _profile_card(
     png = await asyncio.to_thread(
         card.render,
         profile,
-        display_name=member.display_name,
+        display_name=poster.readable(member.display_name, poster.handle_of(member)),
         guild_name=guild.name,
         names=names,
         channel_names=channel_names,

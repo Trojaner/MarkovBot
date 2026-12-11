@@ -1,2 +1,8 @@
 Inter, Instrument Serif and JetBrains Mono, all under the SIL Open Font License 1.1
 (OFL.txt; copyright notices are embedded in each font file).
+
+fallback/ holds Noto fonts (Noto Sans, Noto Serif, Noto Sans Math, Symbols, Symbols 2, JP,
+KR and the other scripts), also under the SIL Open Font License 1.1, from
+https://github.com/notofonts and https://github.com/google/fonts. Noto Sans JP is the
+Regular instance of the variable font; Noto Sans KR is its Regular instance cut down to
+Hangul. Cards fall back to them for characters the faces above do not have.

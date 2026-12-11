@@ -2,8 +2,9 @@
 
 The query is embedded and compared with every message embedding in the
 chosen scope. A message is a result when it is semantically close beyond
-the query's own baseline (``data.on_topic``, the cut /trend uses) or
-contains every query word while not being unrelated to it; ``similarity``
+the query's own baseline (``data.topic_threshold``, the cut /trend
+uses) or contains every query word: as a whole word or, for words of
+``AFFIX_MIN`` or more characters, as the start or end of one. ``similarity``
 replaces the semantic cut. Results are ordered by relevance or by date,
 counted, charted over the period and shown ten per page, with buttons to
 turn pages."""
@@ -27,7 +28,6 @@ from ..insights.data import (
     bucket_counts,
     local_micros,
     make_buckets,
-    on_topic,
     scope_mask,
     similarities,
     topic_threshold,
@@ -41,6 +41,9 @@ if TYPE_CHECKING:
     from ..bot import MarkovBot
 
 PAGE_SIZE = 10
+# Query words this long also match words they start or end; shorter
+# ones ("ok", "is") only match whole words.
+AFFIX_MIN = 3
 SNIPPET_LENGTH = 240
 DEFAULT_PERIOD = "1y"
 # Buttons stop working (and are removed) after this long without a click.
@@ -144,7 +147,13 @@ def run_search(
         return None
     sims = similarities(snap, rows, vector)
     threshold = min_similarity if min_similarity is not None else topic_threshold(sims)
-    hit = on_topic(mirror.corpus, rows, sims, query, threshold=threshold, all_words=True)
+    hit = sims >= threshold
+    words = query.split()
+    if words:
+        hit |= np.asarray(
+            mirror.corpus.rows_matching_words(rows.astype(np.uint32).tolist(), words, AFFIX_MIN),
+            dtype=bool,
+        )
 
     local = local_micros(snap.time[rows], tz)
     buckets = make_buckets(local, period, tz)

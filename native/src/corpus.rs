@@ -3,17 +3,32 @@
 //! unusable messages are kept as empty rows to preserve alignment. An
 //! edited message is re-tokenized into fresh space and its row repointed
 //! (the old tokens become garbage; edits are rare).
+//!
+//! Unusable messages (too short, links, commands) also get their words
+//! in a second, aligned store (``extra``), which only word search reads:
+//! chains and word statistics never see them.
 
 use std::sync::{Arc, RwLock};
 
 use crate::chain::{Chain, ChainBuilder};
-use crate::text::{usable, Tokenizer};
+use crate::text::{normalize, usable, Tokenizer};
 use crate::vocab::Vocab;
 
 pub struct Corpus {
     pub vocab: Arc<RwLock<Vocab>>,
     pub tokenizer: Arc<Tokenizer>,
     rows: RwLock<Rows>,
+    extra: RwLock<Rows>,
+}
+
+/// Tokens of a batch: usable rows' tokens, unusable rows' words, and the
+/// per-row lengths and usable flags.
+struct Tokenized {
+    tokens: Vec<u32>,
+    lengths: Vec<u32>,
+    extra_tokens: Vec<u32>,
+    extra_lengths: Vec<u32>,
+    flags: Vec<bool>,
 }
 
 #[derive(Default)]
@@ -37,6 +52,7 @@ impl Corpus {
             vocab: Arc::new(RwLock::new(Vocab::new())),
             tokenizer: Arc::new(Tokenizer::new(pattern)?),
             rows: RwLock::new(Rows::default()),
+            extra: RwLock::new(Rows::default()),
         })
     }
 
@@ -56,40 +72,68 @@ impl Corpus {
         self.vocab.read().unwrap().len()
     }
 
-    fn tokenize_all(&self, contents: &[String]) -> (Vec<u32>, Vec<u32>, Vec<bool>) {
-        let mut new_tokens: Vec<u32> = Vec::new();
-        let mut lengths: Vec<u32> = Vec::with_capacity(contents.len());
-        let mut flags = Vec::with_capacity(contents.len());
+    fn tokenize_all(&self, contents: &[String]) -> Tokenized {
+        let mut out = Tokenized {
+            tokens: Vec::new(),
+            lengths: Vec::with_capacity(contents.len()),
+            extra_tokens: Vec::new(),
+            extra_lengths: Vec::with_capacity(contents.len()),
+            flags: Vec::with_capacity(contents.len()),
+        };
         let mut vocab = self.vocab.write().unwrap();
         for content in contents {
-            let before = new_tokens.len();
+            let before = out.tokens.len();
+            let extra_before = out.extra_tokens.len();
             match usable(content) {
                 Some(text) => {
                     self.tokenizer
-                        .for_each(&text, |token| new_tokens.push(vocab.intern(token)));
-                    flags.push(true);
+                        .for_each(&text, |token| out.tokens.push(vocab.intern(token)));
+                    out.flags.push(true);
                 }
-                None => flags.push(false),
+                None => {
+                    let text = normalize(content);
+                    self.tokenizer
+                        .for_each(&text, |token| out.extra_tokens.push(vocab.intern(token)));
+                    out.flags.push(false);
+                }
             }
-            lengths.push((new_tokens.len() - before) as u32);
+            out.lengths.push((out.tokens.len() - before) as u32);
+            out.extra_lengths
+                .push((out.extra_tokens.len() - extra_before) as u32);
         }
-        (new_tokens, lengths, flags)
+        out
+    }
+
+    fn append(rows: &mut Rows, tokens: &[u32], lengths: &[u32]) {
+        let mut start = rows.tokens.len() as u64;
+        rows.tokens.extend_from_slice(tokens);
+        for &length in lengths {
+            rows.starts.push(start);
+            rows.lens.push(length);
+            start += length as u64;
+        }
+    }
+
+    fn repoint(rows: &mut Rows, row_ids: &[u32], tokens: &[u32], lengths: &[u32]) {
+        let mut start = rows.tokens.len() as u64;
+        rows.tokens.extend_from_slice(tokens);
+        for (&row, &length) in row_ids.iter().zip(lengths) {
+            rows.starts[row as usize] = start;
+            rows.lens[row as usize] = length;
+            start += length as u64;
+        }
     }
 
     /// Tokenize `usable(content)` for each message; returns the first new
     /// row number and a flag per message telling whether it is usable.
     pub fn add(&self, contents: &[String]) -> (usize, Vec<bool>) {
-        let (new_tokens, lengths, flags) = self.tokenize_all(contents);
+        let batch = self.tokenize_all(contents);
         let mut rows = self.rows.write().unwrap();
+        let mut extra = self.extra.write().unwrap();
         let first = rows.lens.len();
-        let mut start = rows.tokens.len() as u64;
-        rows.tokens.extend_from_slice(&new_tokens);
-        for length in lengths {
-            rows.starts.push(start);
-            rows.lens.push(length);
-            start += length as u64;
-        }
-        (first, flags)
+        Self::append(&mut rows, &batch.tokens, &batch.lengths);
+        Self::append(&mut extra, &batch.extra_tokens, &batch.extra_lengths);
+        (first, batch.flags)
     }
 
     /// Re-tokenize existing rows with new contents (message edits);
@@ -98,20 +142,16 @@ impl Corpus {
         if row_ids.len() != contents.len() {
             return Err("rows and contents differ in length".into());
         }
-        let (new_tokens, lengths, flags) = self.tokenize_all(contents);
+        let batch = self.tokenize_all(contents);
         let mut rows = self.rows.write().unwrap();
+        let mut extra = self.extra.write().unwrap();
         let count = rows.lens.len();
         if let Some(&bad) = row_ids.iter().find(|&&r| r as usize >= count) {
             return Err(format!("row {bad} out of range ({count} rows)"));
         }
-        let mut start = rows.tokens.len() as u64;
-        rows.tokens.extend_from_slice(&new_tokens);
-        for (&row, length) in row_ids.iter().zip(lengths) {
-            rows.starts[row as usize] = start;
-            rows.lens[row as usize] = length;
-            start += length as u64;
-        }
-        Ok(flags)
+        Self::repoint(&mut rows, row_ids, &batch.tokens, &batch.lengths);
+        Self::repoint(&mut extra, row_ids, &batch.extra_tokens, &batch.extra_lengths);
+        Ok(batch.flags)
     }
 
     /// Token count per row.
@@ -232,6 +272,75 @@ impl Corpus {
                         prefixes.iter().any(|p| word.starts_with(p.as_str()))
                     })
                 })
+            })
+            .collect()
+    }
+
+    /// Per row: does every query word occur (casefolded), either as a
+    /// whole word or, for words of at least ``affix_min`` characters, as
+    /// the start or end of one ("araba" matches "araba", "arabada" and
+    /// "yarışaraba")? Empty when no usable words are given.
+    pub fn rows_matching_words(
+        &self,
+        row_ids: &[u32],
+        words: &[String],
+        affix_min: usize,
+    ) -> Vec<bool> {
+        let vocab = self.vocab.read().unwrap();
+        let rows = self.rows.read().unwrap();
+        let extra = self.extra.read().unwrap();
+        let words: Vec<(String, bool)> = words
+            .iter()
+            .map(|w| crate::text::strip_edge_punct(&crate::text::casefold(w)).to_owned())
+            .filter(|w| !w.is_empty())
+            .map(|w| {
+                let affix = w.chars().count() >= affix_min;
+                (w, affix)
+            })
+            .collect();
+        if words.is_empty() || words.len() > 64 {
+            return vec![false; row_ids.len()];
+        }
+        let all: u64 = if words.len() == 64 { u64::MAX } else { (1u64 << words.len()) - 1 };
+        // Canonical word id -> bitmask of the query words it matches.
+        let mut cache: rustc_hash::FxHashMap<u32, u64> = rustc_hash::FxHashMap::default();
+        row_ids
+            .iter()
+            .map(|&row| {
+                if row as usize >= rows.lens.len() {
+                    return false;
+                }
+                let mut seen = 0u64;
+                let tokens = if rows.lens[row as usize] > 0 {
+                    rows.get(row as usize)
+                } else {
+                    extra.get(row as usize)
+                };
+                for &id in tokens.iter() {
+                    let cid = vocab.canon_of_folded(vocab.fold(id));
+                    if cid == crate::vocab::NONE {
+                        continue;
+                    }
+                    seen |= *cache.entry(cid).or_insert_with(|| {
+                        let token = vocab.str(cid);
+                        let mut mask = 0u64;
+                        for (i, (w, affix)) in words.iter().enumerate() {
+                            let hit = if *affix {
+                                token.starts_with(w.as_str()) || token.ends_with(w.as_str())
+                            } else {
+                                token == w
+                            };
+                            if hit {
+                                mask |= 1 << i;
+                            }
+                        }
+                        mask
+                    });
+                    if seen == all {
+                        return true;
+                    }
+                }
+                false
             })
             .collect()
     }

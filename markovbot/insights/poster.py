@@ -697,7 +697,8 @@ def handle_of(user: Any) -> str:
     the account still has one."""
     name = str(getattr(user, "name", "") or "")
     tag = str(getattr(user, "discriminator", "") or "")
-    return f"{name}#{tag}" if name and tag not in ("", "0") else name
+    # "0" is a migrated account; "0000" is Discord's deleted-user placeholder.
+    return f"{name}#{tag}" if name and tag not in ("", "0", "0000") else name
 
 
 async def identity(bot: Any, guild: Any, user_id: int, lang: str = "en") -> tuple[str, str]:

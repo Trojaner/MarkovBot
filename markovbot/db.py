@@ -96,20 +96,26 @@ class Database:
                         self._dsn,
                         min_size=1,
                         max_size=5,
-                        init=self._connection_init,
+                        init=self._init_connection,
                     )
         return self._pool
 
+    async def _init_connection(self, conn: asyncpg.Connection) -> None:
+        if self._connection_init is not None:
+            await self._connection_init(conn)
+
     async def set_connection_init(self, init) -> None:
-        """Install a per-connection init callback; recreates the pool so
-        every connection runs it."""
+        """Install a per-connection init callback. The pool is kept (it
+        may be in use, e.g. by the ingestion API during startup); its
+        connections are expired instead, so each is replaced by one that
+        runs the callback: idle ones on their next acquire, busy ones
+        once released."""
         async with self._lock:
             if self._connection_init is init:
                 return
             self._connection_init = init
             if self._pool is not None:
-                pool, self._pool = self._pool, None
-                await pool.close()
+                await self._pool.expire_connections()
 
     async def migrate(self, semantic: bool) -> None:
         """Apply the idempotent schema changes. A multi-statement simple

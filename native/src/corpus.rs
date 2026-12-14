@@ -276,22 +276,26 @@ impl Corpus {
             .collect()
     }
 
-    /// Per row: does every query word occur (casefolded), either as a
-    /// whole word or, for words of at least ``affix_min`` characters, as
-    /// the start or end of one ("araba" matches "araba", "arabada" and
-    /// "yarışaraba")? Empty when no usable words are given.
-    pub fn rows_matching_words(
+    /// How well each row matches the query words (casefolded):
+    /// 0 - a query word is missing;
+    /// 1 - every word occurs, at least one only as part of a word or
+    ///     stretched: words of ``affix_min`` or more characters match the
+    ///     start or end of a word ("araba" in "arabada"), and any word
+    ///     matches its drawn-out spellings ("hi" in "hiii");
+    /// 2 - every word occurs as a whole word;
+    /// 3 - the row consists of the query words alone.
+    pub fn word_match_levels(
         &self,
         row_ids: &[u32],
         words: &[String],
         affix_min: usize,
-    ) -> Vec<bool> {
+    ) -> Vec<u8> {
         let vocab = self.vocab.read().unwrap();
         let rows = self.rows.read().unwrap();
         let extra = self.extra.read().unwrap();
         let words: Vec<(String, bool)> = words
             .iter()
-            .map(|w| crate::text::strip_edge_punct(&crate::text::casefold(w)).to_owned())
+            .map(|w| crate::text::strip_edge_punct(&crate::text::casefold(w)))
             .filter(|w| !w.is_empty())
             .map(|w| {
                 let affix = w.chars().count() >= affix_min;
@@ -299,18 +303,20 @@ impl Corpus {
             })
             .collect();
         if words.is_empty() || words.len() > 64 {
-            return vec![false; row_ids.len()];
+            return vec![0; row_ids.len()];
         }
         let all: u64 = if words.len() == 64 { u64::MAX } else { (1u64 << words.len()) - 1 };
-        // Canonical word id -> bitmask of the query words it matches.
-        let mut cache: rustc_hash::FxHashMap<u32, u64> = rustc_hash::FxHashMap::default();
+        // Canonical word id -> bitmasks of the query words it matches
+        // whole, and whole or loosely.
+        let mut cache: rustc_hash::FxHashMap<u32, (u64, u64)> = rustc_hash::FxHashMap::default();
         row_ids
             .iter()
             .map(|&row| {
                 if row as usize >= rows.lens.len() {
-                    return false;
+                    return 0;
                 }
-                let mut seen = 0u64;
+                let (mut whole, mut any) = (0u64, 0u64);
+                let mut nothing_else = true;
                 let tokens = if rows.lens[row as usize] > 0 {
                     rows.get(row as usize)
                 } else {
@@ -321,26 +327,35 @@ impl Corpus {
                     if cid == crate::vocab::NONE {
                         continue;
                     }
-                    seen |= *cache.entry(cid).or_insert_with(|| {
+                    let (token_whole, token_any) = *cache.entry(cid).or_insert_with(|| {
                         let token = vocab.str(cid);
-                        let mut mask = 0u64;
+                        let mut masks = (0u64, 0u64);
                         for (i, (w, affix)) in words.iter().enumerate() {
-                            let hit = if *affix {
-                                token.starts_with(w.as_str()) || token.ends_with(w.as_str())
-                            } else {
-                                token == w
-                            };
-                            if hit {
-                                mask |= 1 << i;
+                            if token == w {
+                                masks.0 |= 1 << i;
+                                masks.1 |= 1 << i;
+                            } else if (*affix
+                                && (token.starts_with(w.as_str()) || token.ends_with(w.as_str())))
+                                || crate::text::is_stretched(token, w)
+                            {
+                                masks.1 |= 1 << i;
                             }
                         }
-                        mask
+                        masks
                     });
-                    if seen == all {
-                        return true;
-                    }
+                    whole |= token_whole;
+                    any |= token_any;
+                    nothing_else &= token_whole != 0;
                 }
-                false
+                if any != all {
+                    0
+                } else if whole != all {
+                    1
+                } else if nothing_else {
+                    3
+                } else {
+                    2
+                }
             })
             .collect()
     }

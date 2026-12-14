@@ -88,17 +88,18 @@ impl PyCorpus {
         py.detach(|| self.inner.rows_matching_prefixes(&rows, &prefixes))
     }
 
-    /// Per row: whether every word occurs whole or, when at least
-    /// ``affix_min`` characters long, as the start or end of a word.
+    /// Per row: 0 when a word is missing, 1 when one only occurs inside
+    /// a longer word (``affix_min`` characters or more) or stretched,
+    /// 2 when all occur whole, 3 when the row is nothing but the words.
     #[pyo3(signature = (rows, words, affix_min=3))]
-    fn rows_matching_words(
+    fn word_match_levels(
         &self,
         py: Python<'_>,
         rows: Vec<u32>,
         words: Vec<String>,
         affix_min: usize,
-    ) -> Vec<bool> {
-        py.detach(|| self.inner.rows_matching_words(&rows, &words, affix_min))
+    ) -> Vec<u8> {
+        py.detach(|| self.inner.word_match_levels(&rows, &words, affix_min))
     }
 
     /// Strings for word ids.

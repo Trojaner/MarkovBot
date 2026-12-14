@@ -221,6 +221,8 @@ MIN_TOPIC_WORD = 4
 def topic_threshold(sims: np.ndarray) -> float:
     """The semantic cut for a query: short chat scores high against
     everything, so it sits above the query's own baseline."""
+    if len(sims) == 0:
+        return TOPIC_FLOOR
     return max(TOPIC_FLOOR, float(np.quantile(sims, TOPIC_QUANTILE)) + TOPIC_MARGIN)
 
 

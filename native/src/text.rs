@@ -104,6 +104,40 @@ pub fn strip_edge_punct(token: &str) -> String {
     edge_punct().replace_all(token, "").into_owned()
 }
 
+/// Whether ``token`` is ``word`` with letters drawn out ("hiii" for
+/// "hi", "yeees" for "yes"); both casefolded. A letter counts as drawn
+/// out when it repeats three or more times, or is the word's last one:
+/// a doubled letter inside a word often spells another word ("loose"
+/// for "lose"). Digits never stretch.
+pub fn is_stretched(token: &str, word: &str) -> bool {
+    fn run(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<(char, usize)> {
+        let c = chars.next()?;
+        let mut length = 1;
+        while chars.next_if_eq(&c).is_some() {
+            length += 1;
+        }
+        Some((c, length))
+    }
+    if token.len() <= word.len() {
+        return false;
+    }
+    let (mut token, mut word) = (token.chars().peekable(), word.chars().peekable());
+    loop {
+        match (run(&mut token), run(&mut word)) {
+            (None, None) => return true,
+            (Some((t, t_length)), Some((w, w_length))) if t == w => {
+                let drawn_out = t.is_alphabetic()
+                    && t_length > w_length
+                    && (t_length >= 3 || word.peek().is_none());
+                if t_length != w_length && !drawn_out {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
 pub const DEFAULT_TOKEN_PATTERN: &str = r"(?![\p{Z}\p{C}])[\p{L}\p{M}\p{S}\p{N}\p{P}]+";
 
 /// `regex.findall(pattern, text)` without capture groups.
@@ -172,6 +206,23 @@ mod tests {
     fn casefold_full() {
         assert_eq!(casefold("Straße"), "strasse");
         assert_eq!(casefold("İSTANBUL"), "i\u{307}stanbul");
+    }
+
+    #[test]
+    fn stretched_spellings() {
+        for (token, word) in [("hii", "hi"), ("hiiii", "hi"), ("hhhiii", "hi"), ("yeees", "yes"), ("hiii", "hii")] {
+            assert!(is_stretched(token, word), "{token} / {word}");
+        }
+        for (token, word) in [
+            ("hi", "hi"),
+            ("hi", "hii"),
+            ("his", "hi"),
+            ("ohi", "hi"),
+            ("loose", "lose"),
+            ("1000", "10"),
+        ] {
+            assert!(!is_stretched(token, word), "{token} / {word}");
+        }
     }
 
     #[test]

@@ -1,13 +1,14 @@
 """/search: semantic search over the imported messages.
 
-The query is embedded and compared with every message embedding in the
-chosen scope. A message is a result when it is semantically close beyond
-the query's own baseline (``data.topic_threshold``, the cut /trend
-uses) or contains every query word: as a whole word or, for words of
-``AFFIX_MIN`` or more characters, as the start or end of one. ``similarity``
-replaces the semantic cut. Results are ordered by relevance or by date,
-counted, charted over the period and shown ten per page, with buttons to
-turn pages."""
+Every message in the chosen scope is searched, repeats included. One is
+a result when it contains every query word: as a whole word, drawn out
+("hiii" for "hi") or, for words of ``AFFIX_MIN`` or more characters, as
+the start or end of one. Messages with an embedding (three words or
+more) are also results when they are semantically close beyond the
+query's own baseline (``data.topic_threshold``, the cut /trend uses);
+``similarity`` replaces that cut. Results are ordered by relevance (see
+``run_search``) or by date, counted, charted over the period and shown
+ten per page, with buttons to turn pages."""
 
 from __future__ import annotations
 
@@ -33,7 +34,7 @@ from ..insights.data import (
     topic_threshold,
 )
 from ..insights.periods import Period, PeriodError, parse_period
-from ..mirror import from_micros
+from ..mirror import STATE_EMBEDDED, from_micros
 from ..util import ephemeral_notice, is_blocked, safe_defer, try_message
 from .embedder import get_embedder
 
@@ -42,7 +43,7 @@ if TYPE_CHECKING:
 
 PAGE_SIZE = 10
 # Query words this long also match words they start or end; shorter
-# ones ("ok", "is") only match whole words.
+# ones ("ok", "is") only match whole or drawn-out words.
 AFFIX_MIN = 3
 SNIPPET_LENGTH = 240
 DEFAULT_PERIOD = "1y"
@@ -102,8 +103,9 @@ class SearchResult:
     """Every match of one search, in display order."""
 
     rows: np.ndarray  # mirror indices
-    sims: np.ndarray
+    sims: np.ndarray  # NaN for messages without an embedding
     candidates: int  # messages searched
+    embedded: int  # of those, messages with an embedding
     threshold: float  # semantic cut applied
     people: int
     x: list
@@ -133,11 +135,15 @@ def run_search(
     ignored: frozenset[int] = frozenset(),
     min_similarity: float | None = None,
 ) -> SearchResult | None:
-    """Scores every embedded message in scope; None when there are none."""
+    """Searches every message in scope; None when there are none.
+
+    Relevance puts messages that are nothing but the query words first,
+    then those with every word whole, then those with a word only drawn
+    out or inside a longer one, then those only close in meaning. Within
+    each group the most similar come first, then messages without an
+    embedding; ties go to the newest."""
     snap = mirror.snapshot()
-    mask = scope_mask(
-        snap, guild_id, period, user_id=user_id, embedded=True, include_duplicates=False
-    )
+    mask = scope_mask(snap, guild_id, period, user_id=user_id)
     if channel_id is not None:
         mask &= snap.channel_id == channel_id
     if user_id is None and ignored:
@@ -145,15 +151,21 @@ def run_search(
     rows = np.flatnonzero(mask)
     if len(rows) == 0:
         return None
-    sims = similarities(snap, rows, vector)
-    threshold = min_similarity if min_similarity is not None else topic_threshold(sims)
-    hit = sims >= threshold
-    words = query.split()
-    if words:
-        hit |= np.asarray(
-            mirror.corpus.rows_matching_words(rows.astype(np.uint32).tolist(), words, AFFIX_MIN),
-            dtype=bool,
-        )
+    embedded = snap.state[rows] == STATE_EMBEDDED
+    sims = np.full(len(rows), np.nan, dtype=np.float32)
+    sims[embedded] = similarities(snap, rows[embedded], vector)
+    if min_similarity is not None:
+        threshold = min_similarity
+    else:
+        # Repeats would skew the query's baseline.
+        threshold = topic_threshold(sims[embedded & ~snap.duplicate[rows]])
+    levels = np.frombuffer(
+        mirror.corpus.word_match_levels(
+            rows.astype(np.uint32).tolist(), query.split(), AFFIX_MIN
+        ),
+        dtype=np.uint8,
+    )
+    hit = (sims >= threshold) | (levels > 0)  # NaN compares false
 
     local = local_micros(snap.time[rows], tz)
     buckets = make_buckets(local, period, tz)
@@ -161,7 +173,8 @@ def run_search(
 
     matched, matched_sims = rows[hit], sims[hit]
     if sort == "relevance":
-        order = np.argsort(-matched_sims, kind="stable")
+        scores = np.where(np.isnan(matched_sims), -np.inf, matched_sims)
+        order = np.lexsort((-snap.time[matched], -scores, -levels[hit].astype(np.int8)))
     else:
         order = np.argsort(snap.time[matched], kind="stable")
         if sort == "newest":
@@ -170,6 +183,7 @@ def run_search(
         rows=matched[order],
         sims=matched_sims[order],
         candidates=len(rows),
+        embedded=int(embedded.sum()),
         threshold=float(threshold),
         people=int(len(np.unique(snap.user_id[matched]))),
         x=buckets.starts,
@@ -239,7 +253,7 @@ class SearchPages:
                 found[author],
                 f"{poster.channel_name(guild, int(snap.channel_id[i]))}  ·  "
                 f"{i18n.fmt_date(lang, from_micros(snap.time[i]).replace(tzinfo=timezone.utc))}",
-                i18n.pct(lang, float(sim)),
+                "" if np.isnan(sim) else i18n.pct(lang, float(sim)),
             )
             for i, sim, content, author in zip(indices, page_sims, contents, authors)
         ]
@@ -483,11 +497,9 @@ class SearchCog(discord.Cog):
             ignored=ignored,
             min_similarity=similarity,
         )
-        if result is None:
-            await ephemeral_notice(ctx, T(lang, "no_embeddings", label=span.label))
-            return
-        if result.total == 0:
-            await ephemeral_notice(ctx, T(lang, "no_matches", label=span.label))
+        if result is None or result.total == 0:
+            key = "no_embeddings" if result is not None and result.embedded == 0 else "no_matches"
+            await ephemeral_notice(ctx, T(lang, key, label=span.label))
             return
 
         pages = SearchPages(

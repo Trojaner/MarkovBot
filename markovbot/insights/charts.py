@@ -6,16 +6,36 @@ exact numbers, standing in for the table view a static image lacks."""
 
 from __future__ import annotations
 
+import functools
 import io
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from typing import Sequence
+from typing import Callable, ParamSpec, Sequence
 
 from .. import i18n
 from .theme import HAIRLINE as AXIS
 from .theme import INK, MUTED, SERIES, SURFACE, TRACK as GRID
 from .theme import INK_2 as INK_SECONDARY
+
 WIDTH_PX, HEIGHT_PX, DPI = 1000, 460, 100
 BAR_MAX_PX = 24
+
+
+# matplotlib caches open font files per thread, and every font brings its
+# fallback faces along: charts drawn on many worker threads run the process
+# out of file handles. pyplot is not thread-safe either.
+_THREAD = ThreadPoolExecutor(max_workers=1, thread_name_prefix="charts")
+P = ParamSpec("P")
+
+
+def _on_chart_thread(draw: Callable[P, bytes]) -> Callable[P, bytes]:
+    """Runs ``draw`` on the one chart thread and waits for its image."""
+
+    @functools.wraps(draw)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> bytes:
+        return _THREAD.submit(draw, *args, **kwargs).result()
+
+    return wrapper
 
 
 _FONTS_READY = False
@@ -147,6 +167,7 @@ def _save(fig, plt, scale: float = 1.0) -> bytes:
     return buffer.getvalue()
 
 
+@_on_chart_thread
 def line_chart(
     x: Sequence,
     series: Sequence[tuple[str, Sequence[float]]],
@@ -212,6 +233,7 @@ def _fmt(value: float, percent: bool, lang: str = "en") -> str:
     return i18n.pct(lang, value, 1) if percent else i18n.num(lang, value)
 
 
+@_on_chart_thread
 def column_chart(
     labels: Sequence[str],
     values: Sequence[float],
@@ -272,6 +294,7 @@ def column_chart(
     return _save(fig, plt, scale)
 
 
+@_on_chart_thread
 def area_chart(
     x: Sequence[datetime],
     values: Sequence[float],

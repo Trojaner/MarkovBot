@@ -9,6 +9,22 @@ from .bot import MarkovBot
 from .config import Config
 
 
+OPEN_FILES = 8192
+
+
+def _raise_open_file_limit() -> None:
+    """launchd starts services with a soft limit of 256 open files, which
+    fonts, database connections and API clients can use up."""
+    try:
+        import resource
+    except ImportError:  # Windows
+        return
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    wanted = OPEN_FILES if hard == resource.RLIM_INFINITY else min(OPEN_FILES, hard)
+    if soft != resource.RLIM_INFINITY and soft < wanted:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+
+
 async def _run(config: Config, api_config: api.ApiConfig | None) -> None:
     # The bot (and a potential SOCKS connector) must be created inside a
     # running event loop.
@@ -25,6 +41,7 @@ async def _run(config: Config, api_config: api.ApiConfig | None) -> None:
 
 def main() -> None:
     load_dotenv()
+    _raise_open_file_limit()
 
     logging.basicConfig(
         level=os.environ.get("LOG_LEVEL", "INFO").upper(),

@@ -26,7 +26,9 @@ from typing import TYPE_CHECKING, Any
 from aiohttp import web
 
 from . import api_commands, api_context, i18n
+from .insights.periods import parse_period
 from .markov import generator
+from .reactions import ReactionEvent
 from .semantic import backfill as semantic_backfill
 
 if TYPE_CHECKING:
@@ -34,7 +36,10 @@ if TYPE_CHECKING:
 
 CONFIG_PATHS = ("api.toml", "/etc/markovbot/api.toml")
 MAX_MESSAGES_PER_REQUEST = 500
+MAX_REACTIONS_PER_REQUEST = 1000
 MAX_CONTENT_LENGTH = 5000
+MAX_EMOJI_LENGTH = 64
+MAX_PERIOD_LENGTH = 100
 MAX_BODY_BYTES = 8 * 1024 * 1024
 MAX_AUTHORS = 25
 MIN_KEY_LENGTH = 24
@@ -129,6 +134,55 @@ def parse_messages(payload: Any) -> list[tuple[int, int, int, int, str, datetime
     return rows
 
 
+def _emoji(value: Any) -> dict:
+    """Discord's partial emoji: ``id`` is null for a plain character."""
+    if not isinstance(value, dict):
+        raise BadRequest("emoji must be an object")
+    name = value.get("name")
+    if name is not None and (not isinstance(name, str) or len(name) > MAX_EMOJI_LENGTH):
+        raise BadRequest(f"emoji.name must be a string of at most {MAX_EMOJI_LENGTH} characters")
+    if value.get("id") is not None:
+        return {
+            "emoji": str(_snowflake(value["id"], "emoji.id")),
+            "name": name or "",
+            "animated": value.get("animated") is True,
+        }
+    # Digits alone would read as a custom emoji's id.
+    if not name or name.isdigit():
+        raise BadRequest("emoji needs an id or a character as its name")
+    return {"emoji": name, "name": name}
+
+
+def parse_reactions(payload: Any) -> list[ReactionEvent]:
+    """Validates a reactions body, keeping its order. A removal may leave
+    out ``user_id`` (everyone) and ``emoji`` (every emoji)."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("reactions"), list):
+        raise BadRequest("body must be an object with a reactions list")
+    items = payload["reactions"]
+    if len(items) > MAX_REACTIONS_PER_REQUEST:
+        raise BadRequest(f"at most {MAX_REACTIONS_PER_REQUEST} reactions per request")
+    events = []
+    for index, item in enumerate(items):
+        try:
+            if not isinstance(item, dict):
+                raise BadRequest("must be an object")
+            if item.get("type") not in ("add", "remove"):
+                raise BadRequest("type must be add or remove")
+            removed = item["type"] == "remove"
+            user_id, emoji = item.get("user_id"), item.get("emoji")
+            events.append(ReactionEvent(
+                _snowflake(item.get("message_id"), "message_id"),
+                _snowflake(item.get("guild_id"), "guild_id"),
+                _snowflake(item.get("channel_id"), "channel_id"),
+                None if removed and user_id is None else _snowflake(user_id, "user_id"),
+                removed=removed,
+                **({} if removed and emoji is None else _emoji(emoji)),
+            ))
+        except BadRequest as error:
+            raise BadRequest(f"reactions[{index}]: {error}") from None
+    return events
+
+
 @web.middleware
 async def _auth(request: web.Request, handler):
     if request.path == "/api/health":
@@ -212,6 +266,39 @@ async def _ingest(request: web.Request) -> web.Response:
             print(f"api: could not start embedding backfill: {exc}")
 
     return web.json_response({"received": len(rows), "inserted": inserted})
+
+
+async def _reactions(request: web.Request) -> web.Response:
+    bot: MarkovBot = request.app[BOT_KEY]
+    try:
+        events = parse_reactions(await request.json())
+    except BadRequest as error:
+        return web.json_response({"error": str(error)}, status=400)
+    except ValueError:
+        return web.json_response({"error": "body must be JSON"}, status=400)
+    await bot.db.apply_reactions(events)
+    return web.json_response({"received": len(events)})
+
+
+async def _period(request: web.Request) -> web.Response:
+    """A date range as the insight commands take it, as message ids for an
+    importer that reads only that period."""
+    bot: MarkovBot = request.app[BOT_KEY]
+    try:
+        payload = await request.json()
+    except ValueError:
+        return web.json_response({"error": "body must be JSON"}, status=400)
+    text = payload.get("period") if isinstance(payload, dict) else None
+    if not isinstance(text, str) or not text.strip() or len(text) > MAX_PERIOD_LENGTH:
+        return web.json_response({"error": "period must be a date range"}, status=400)
+    try:
+        period = parse_period(
+            text, bot.config.display_timezone, lang=i18n.normalize(payload.get("language"))
+        )
+    except (ValueError, OverflowError) as error:
+        return web.json_response({"error": str(error)}, status=400)
+    first, end = (None if at is None else str(at) for at in period.message_ids())
+    return web.json_response({"label": period.label, "first_message_id": first, "end_message_id": end})
 
 
 def _ids(payload: Any, *names: str) -> list[int]:
@@ -325,6 +412,8 @@ def create_app(bot: "MarkovBot", key: str) -> web.Application:
     app.router.add_get("/api/channels/{channel_id}", _channel)
     app.router.add_get("/api/channels/{channel_id}/authors", _authors)
     app.router.add_post("/api/messages", _ingest)
+    app.router.add_post("/api/reactions", _reactions)
+    app.router.add_post("/api/period", _period)
     app.router.add_get("/api/commands", _commands)
     app.router.add_post("/api/commands/{name}", _run_command)
     app.router.add_get("/api/jobs/{job_id}", _job)

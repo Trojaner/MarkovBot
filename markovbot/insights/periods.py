@@ -44,6 +44,7 @@ MONTHS = {
     "eylül": 9, "eylul": 9, "ekim": 10, "kasım": 11, "kasim": 11,
     "aralık": 12, "aralik": 12,
 }
+DISCORD_EPOCH = datetime(2015, 1, 1)
 UNITS = {
     "d": "day", "day": "day", "days": "day",
     "w": "week", "wk": "week", "week": "week", "weeks": "week",
@@ -125,6 +126,16 @@ class Period:
 
     def contains_all(self) -> bool:
         return self.start is None and self.end is None
+
+    def message_ids(self) -> tuple[int | None, int | None]:
+        """The first message id of the period and the first one after it,
+        None where the period is open."""
+        return tuple(None if at is None else _snowflake(at) for at in (self.start, self.end))
+
+
+def _snowflake(at: datetime) -> int:
+    """The lowest message id Discord can give out at ``at``."""
+    return max((at - DISCORD_EPOCH) // timedelta(milliseconds=1), 0) << 22
 
 
 def _add_months(day: date, months: int) -> date:

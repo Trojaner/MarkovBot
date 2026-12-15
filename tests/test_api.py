@@ -5,6 +5,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from markovbot import api
+from markovbot.reactions import ReactionEvent
 
 KEY = "k" * 32
 
@@ -12,6 +13,10 @@ KEY = "k" * 32
 class FakeDb:
     def __init__(self):
         self.rows = []
+        self.reactions = []
+
+    async def apply_reactions(self, events):
+        self.reactions.extend(events)
 
     async def insert_messages(self, rows):
         self.rows.extend(rows)
@@ -45,6 +50,7 @@ class FakeMirror:
 
 class FakeConfig:
     semantic_auto_embed = False
+    display_timezone = "Europe/Istanbul"
 
 
 class FakeBot:
@@ -126,6 +132,67 @@ def test_invalid_bodies_are_rejected(bad):
         response = await client.post("/api/messages", json=bad, headers=AUTH)
         assert response.status == 400
         assert bot.db.rows == []
+    run(test)
+
+
+def reaction(**extra):
+    return {"type": "add", "message_id": "1", "guild_id": "10", "channel_id": "20", "user_id": "30",
+            "emoji": {"id": None, "name": "❤️"}, **extra}
+
+
+def test_reactions_are_passed_on_in_order():
+    async def test(client, bot):
+        custom = {"id": "42", "name": "pepe", "animated": True}
+        body = {"reactions": [
+            reaction(), reaction(emoji=custom), reaction(type="remove", user_id=None, emoji=custom),
+            reaction(type="remove", user_id=None, emoji=None),
+        ]}
+        assert (await client.post("/api/reactions", json=body)).status == 401
+        response = await client.post("/api/reactions", json=body, headers=AUTH)
+        assert await response.json() == {"received": 4}
+        assert bot.db.reactions == [
+            ReactionEvent(1, 10, 20, 30, "❤️", "❤️"),
+            ReactionEvent(1, 10, 20, 30, "42", "pepe", True),
+            ReactionEvent(1, 10, 20, None, "42", "pepe", True, removed=True),
+            ReactionEvent(1, 10, 20, removed=True),
+        ]
+    run(test)
+
+
+@pytest.mark.parametrize("bad", [
+    {"messages": []},
+    {"reactions": ["x"]},
+    {"reactions": [reaction(type="toggle")]},
+    {"reactions": [reaction(user_id=None)]},
+    {"reactions": [reaction(emoji=None)]},
+    {"reactions": [reaction(emoji={"id": None, "name": "42"})]},
+    {"reactions": [reaction(emoji={"id": "x", "name": "pepe"})]},
+    {"reactions": [reaction()] * 1001},
+])
+def test_invalid_reactions_are_rejected(bad):
+    async def test(client, bot):
+        assert (await client.post("/api/reactions", json=bad, headers=AUTH)).status == 400
+        assert bot.db.reactions == []
+    run(test)
+
+
+def test_period_is_given_as_message_ids_in_the_display_time_zone():
+    async def test(client, bot):
+        async def ask(**body):
+            response = await client.post("/api/period", json=body, headers=AUTH)
+            return response.status, await response.json()
+
+        # 2024-01-01 and 2025-01-01 at 00:00 in Istanbul (UTC+3), as snowflakes.
+        assert await ask(period="2024", language="tr") == (200, {
+            "label": "2024", "first_message_id": str((1704056400000 - 1420070400000) << 22),
+            "end_message_id": str((1735678800000 - 1420070400000) << 22),
+        })
+        assert await ask(period="tüm zamanlar", language="tr") == (
+            200, {"label": "tüm zamanlar", "first_message_id": None, "end_message_id": None},
+        )
+        for bad in ("someday", "0000", "", None, "x" * 101):
+            assert (await ask(period=bad))[0] == 400
+        assert (await client.post("/api/period", json={"period": "2024"})).status == 401
     run(test)
 
 

@@ -1,7 +1,11 @@
 import asyncio
 from datetime import datetime
+from itertools import groupby
+from typing import Sequence
 
 import asyncpg
+
+from .reactions import ReactionEvent
 
 # Additive, idempotent schema changes, applied at startup. Nothing here
 # rewrites a table or deletes rows:
@@ -43,6 +47,26 @@ MIGRATIONS = (
     "CREATE TABLE IF NOT EXISTS guild_settings ("
     " guild_id numeric NOT NULL PRIMARY KEY,"
     " language text NOT NULL DEFAULT 'en')",
+    # Who reacted to which message. ``emoji`` is a custom emoji's id or
+    # the character itself. The message may not be stored (a bot's, or
+    # older than the import), so there is no foreign key.
+    "CREATE TABLE IF NOT EXISTS reactions ("
+    " message_id numeric NOT NULL,"
+    " user_id numeric NOT NULL,"
+    " emoji text NOT NULL,"
+    " emoji_name text NOT NULL,"
+    " animated boolean NOT NULL DEFAULT false,"
+    " guild_id numeric NOT NULL,"
+    " channel_id numeric NOT NULL,"
+    " PRIMARY KEY (message_id, user_id, emoji))",
+    "CREATE INDEX IF NOT EXISTS reactions_guild_user_index"
+    " ON reactions (guild_id, user_id)",
+    # Channels with a period being read again: how far it got, and the
+    # message it stops before.
+    "CREATE TABLE IF NOT EXISTS import_rereads ("
+    " channel_id numeric NOT NULL PRIMARY KEY,"
+    " last_message_id numeric NOT NULL,"
+    " until_message_id numeric NOT NULL)",
 )
 
 SEMANTIC_MIGRATIONS = (
@@ -139,6 +163,50 @@ class Database:
             " WHERE message_id = ANY($1::numeric[])",
             message_ids,
         )
+
+    async def apply_reactions(self, events: Sequence[ReactionEvent]) -> None:
+        """Add and remove reactions in the order they happened."""
+        if not events:
+            return
+        pool = await self.pool()
+        async with pool.acquire() as conn, conn.transaction():
+            for removed, group in groupby(events, key=lambda event: event.removed):
+                if removed:
+                    await conn.executemany(
+                        "DELETE FROM reactions WHERE message_id = $1"
+                        " AND ($2::numeric IS NULL OR user_id = $2)"
+                        " AND ($3::text IS NULL OR emoji = $3)",
+                        [(e.message_id, e.user_id, e.emoji) for e in group],
+                    )
+                else:
+                    await conn.executemany(
+                        "INSERT INTO reactions (message_id, user_id, emoji,"
+                        " emoji_name, animated, guild_id, channel_id)"
+                        " VALUES ($1, $2, $3, $4, $5, $6, $7)"
+                        " ON CONFLICT (message_id, user_id, emoji) DO NOTHING",
+                        [
+                            (e.message_id, e.user_id, e.emoji, e.name or "",
+                             e.animated, e.guild_id, e.channel_id)
+                            for e in group
+                        ],
+                    )
+
+    async def user_reactions(
+        self, guild_id: int, user_id: int
+    ) -> list[tuple[str, str, int]]:
+        """(emoji, name, count) for the reactions someone gave in a
+        server, leaving out those on deleted messages."""
+        pool = await self.pool()
+        rows = await pool.fetch(
+            "SELECT r.emoji, max(r.emoji_name) AS name, count(*) AS uses"
+            " FROM reactions r WHERE r.guild_id = $1 AND r.user_id = $2"
+            " AND NOT EXISTS (SELECT 1 FROM messages m"
+            " WHERE m.message_id = r.message_id AND m.deleted)"
+            " GROUP BY r.emoji",
+            guild_id,
+            user_id,
+        )
+        return [(row["emoji"], row["name"], int(row["uses"])) for row in rows]
 
     async def record_guesses(
         self, guild_id: int, results: list[tuple[int, bool]]
@@ -310,6 +378,37 @@ class Database:
             )
             for row in rows
         ]
+
+    async def save_reread(
+        self, channel_id: int, last_message_id: int, until_message_id: int
+    ) -> None:
+        pool = await self.pool()
+        await pool.execute(
+            "INSERT INTO import_rereads"
+            " (channel_id, last_message_id, until_message_id)"
+            " VALUES ($1, $2, $3) ON CONFLICT (channel_id)"
+            " DO UPDATE SET last_message_id = excluded.last_message_id,"
+            " until_message_id = excluded.until_message_id",
+            channel_id,
+            last_message_id,
+            until_message_id,
+        )
+
+    async def finish_reread(self, channel_id: int) -> None:
+        pool = await self.pool()
+        await pool.execute(
+            "DELETE FROM import_rereads WHERE channel_id = $1", channel_id
+        )
+
+    async def list_rereads(self) -> list[tuple[int, int, int]]:
+        """(channel_id, last message read, message to stop before) of
+        unfinished re-reads."""
+        pool = await self.pool()
+        rows = await pool.fetch(
+            "SELECT channel_id, last_message_id, until_message_id"
+            " FROM import_rereads"
+        )
+        return [tuple(int(value) for value in row) for row in rows]
 
     async def insert_messages(
         self,

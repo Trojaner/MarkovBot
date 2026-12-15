@@ -1,7 +1,10 @@
 """Channel import worker.
 
 State is persisted in the ``pending_imports`` table, so an interrupted
-import resumes automatically (see MarkovBot._resume_pending_imports)."""
+import resumes automatically (see MarkovBot._resume_pending_imports).
+Reading a period of a channel again keeps its position in
+``import_rereads`` instead, since the newest stored message says nothing
+about how far that got."""
 
 from __future__ import annotations
 
@@ -11,7 +14,7 @@ from typing import TYPE_CHECKING
 import aiohttp
 import discord
 
-from . import embeds, i18n
+from . import embeds, i18n, reactions
 from .i18n import Strings
 from .markov import generator
 from .semantic import backfill as semantic_backfill
@@ -19,6 +22,7 @@ from .util import try_message
 
 if TYPE_CHECKING:
     from .bot import MarkovBot
+    from .insights.periods import Period
 
 IMPORT_BATCH_SIZE = 200
 IMPORT_MAX_RETRIES = 30
@@ -36,12 +40,29 @@ T = Strings({
         "İçe aktarma #{id} numaralı mesajın ardından devam ediyor.",
     ),
     "starting": ("Starting initial import.", "İlk içe aktarma başlıyor."),
+    "rereading": (
+        "Reading {label} again to add missing messages and reactions.",
+        "{label} yeniden okunuyor, eksik mesajlar ve tepkiler ekleniyor.",
+    ),
+    "period_first": (
+        "This channel has no imported messages yet. Run /import without a period first.",
+        "Bu kanaldan henüz mesaj alınmamış. Önce /import komutunu dönem vermeden çalıştır.",
+    ),
+    "period_empty": (
+        "No imported messages to read again for {label}.",
+        "Yeniden okunacak mesaj yok ({label}).",
+    ),
     "progress_title": ("Importing...", "İçe aktarılıyor..."),
     "progress": ("Imported messages: {count}", "İçe aktarılan mesaj sayısı: {count}"),
     "paused_title": ("Import paused", "İçe aktarma duraklatıldı"),
     "paused": (
         "Connection unstable after {count} imported messages. The import resumes automatically.",
         "{count} mesaj içe aktarıldıktan sonra bağlantı kararsızlaştı. İçe aktarma kendiliğinden devam edecek.",
+    ),
+    "reread_progress": ("Messages read: {count}", "Okunan mesaj sayısı: {count}"),
+    "reread_done": (
+        "Done: Read {count} messages again, {new} of them new",
+        "Tamamlandı: {count} mesaj yeniden okundu, {new} tanesi yeni",
     ),
     "done": ("Done: Imported {count} messages", "Tamamlandı: {count} mesaj içe aktarıldı"),
 })
@@ -61,12 +82,17 @@ async def run_import(
     ctx: discord.ApplicationContext | None = None,
     after_id: int | None = None,
     quiet: bool = False,
+    until_id: int | None = None,
+    label: str = "",
 ) -> None:
     """Import a channel's history. ``ctx`` is present only when started
     interactively; resumed imports report to the logs alone.
     ``after_id`` starts after that message instead of the newest stored
     one (gap fill after downtime, while live ingestion already stores
-    newer messages); ``quiet`` logs only when something was imported."""
+    newer messages); ``quiet`` logs only when something was imported.
+    With ``until_id`` this is a re-read of stored history for what it
+    lacks (reactions): from after ``after_id`` up to that message,
+    ``label`` naming the period (see import_period)."""
     if channel.id in bot.active_imports:
         if ctx:
             await try_message(
@@ -79,11 +105,16 @@ async def run_import(
 
     bot.active_imports.add(channel.id)
     try:
-        await _run_import(bot, channel, user_id, ctx, after_id, quiet)
+        await _run_import(bot, channel, user_id, ctx, after_id, quiet, until_id, label)
     except TRANSIENT_ERRORS:
         raise
     except Exception:
-        if bot.import_state_ok:
+        if until_id is not None:
+            try:
+                await bot.db.finish_reread(channel.id)
+            except Exception as exc:
+                print(f"/import: could not clear the re-read: {exc}")
+        elif bot.import_state_ok:
             try:
                 await bot.db.remove_pending_import(channel.id)
             except Exception as exc:
@@ -93,6 +124,30 @@ async def run_import(
         bot.active_imports.discard(channel.id)
 
 
+async def import_period(
+    bot: "MarkovBot",
+    channel: discord.TextChannel,
+    period: "Period",
+    ctx: discord.ApplicationContext,
+) -> None:
+    """Read a period of an imported channel again. It ends at the newest
+    stored message at the latest: storing newer ones would make the next
+    import skip whatever lies in between."""
+    lang = i18n.of(bot, ctx)
+    newest = await bot.db.latest_message_id(channel.id)
+    if newest is None:
+        await try_message(ctx.followup.send(T(lang, "period_first"), ephemeral=True), "send import notice")
+        return
+    first, end = period.message_ids()
+    after_id = max((first or 0) - 1, channel.id)
+    until_id = newest + 1 if end is None else min(end, newest + 1)
+    if after_id + 1 >= until_id:
+        notice = T(lang, "period_empty", label=period.label)
+        await try_message(ctx.followup.send(notice, ephemeral=True), "send import notice")
+        return
+    await run_import(bot, channel, ctx=ctx, after_id=after_id, until_id=until_id, label=period.label)
+
+
 async def _run_import(
     bot: "MarkovBot",
     channel: discord.TextChannel,
@@ -100,7 +155,12 @@ async def _run_import(
     ctx: discord.ApplicationContext | None,
     after_id: int | None = None,
     quiet: bool = False,
+    until_id: int | None = None,
+    label: str = "",
 ) -> None:
+    reread = until_id is not None
+    if reread:
+        await bot.db.save_reread(channel.id, after_id, until_id)
     if after_id is not None:
         latest_message_id, count = after_id, 0
     else:
@@ -108,12 +168,14 @@ async def _run_import(
         count = await bot.db.message_count(channel.id, user_id)
     imported = 0
 
-    if bot.import_state_ok:
+    if bot.import_state_ok and not reread:
         await bot.db.add_pending_import(channel.id, user_id)
 
     lang = i18n.language(bot, channel.guild)
     notice = embeds.info(lang=lang)
-    if latest_message_id is not None:
+    if reread:
+        notice.description = T(lang, "rereading", label=label)
+    elif latest_message_id is not None:
         notice.description = T(lang, "continuing", id=latest_message_id)
     else:
         latest_message_id = channel.id
@@ -130,20 +192,25 @@ async def _run_import(
         )
 
     batch: list[tuple] = []
+    reacted: list[reactions.ReactionEvent] = []
 
     async def flush() -> None:
-        nonlocal batch, count, imported
+        nonlocal batch, reacted, count, imported
         if not batch:
             return
         await bot.db.insert_messages(batch)
+        await bot.db.apply_reactions(reacted)
+        reacted = []
         await bot.mirror.loaded.wait()
         imported += await bot.mirror.add_messages(batch)
         count += len(batch)
+        if reread:
+            await bot.db.save_reread(channel.id, batch[-1][0], until_id)
         batch = []
         print(f"/import: #{channel.name}: imported messages: {count}")
         if ctx:
             progress = embeds.info(T(lang, "progress_title"), lang=lang)
-            progress.description = T(lang, "progress", count=i18n.num(lang, count))
+            progress.description = T(lang, "reread_progress" if reread else "progress", count=i18n.num(lang, count))
             await try_message(
                 ctx.edit(embed=progress), "update import progress"
             )
@@ -161,6 +228,13 @@ async def _run_import(
                 after=discord.Object(id=last_seen),
                 oldest_first=True,
             ):
+                if reread and message.id >= until_id:
+                    break
+                person = not (message.author.bot or message.author.system)
+                # Before last_seen moves on, so that a message whose
+                # reactions failed to load is read again.
+                if person and message.reactions:
+                    reacted.extend(await reactions.fetch(message))
                 last_seen = message.id
 
                 fetched += 1
@@ -172,7 +246,7 @@ async def _run_import(
                     if delay > 0:
                         await asyncio.sleep(delay)
 
-                if message.author.bot or message.author.system:
+                if not person:
                     continue
 
                 batch.append(
@@ -227,7 +301,9 @@ async def _run_import(
     except Exception as exc:
         print(f"/import: could not start embedding backfill: {exc}")
 
-    if bot.import_state_ok:
+    if reread:
+        await bot.db.finish_reread(channel.id)
+    elif bot.import_state_ok:
         await bot.db.remove_pending_import(channel.id)
 
     if not quiet or imported:
@@ -237,7 +313,12 @@ async def _run_import(
         )
     if ctx:
         done = embeds.success(lang=lang)
-        done.description = T(lang, "done", count=i18n.num(lang, count))
+        done.description = T(
+            lang,
+            "reread_done" if reread else "done",
+            count=i18n.num(lang, count),
+            new=i18n.num(lang, imported),
+        )
         await try_message(
             ctx.followup.send(embed=done), "send import completion notice"
         )

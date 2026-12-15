@@ -11,9 +11,9 @@ from typing import TYPE_CHECKING
 
 import discord
 
-from .. import embeds, i18n
+from .. import embeds, i18n, people
 from ..i18n import Strings
-from ..insights import card, poster
+from ..insights import card, emojis, poster
 from ..insights.profile import ProfileEngine
 from ..markov import generator
 from ..util import try_message
@@ -157,6 +157,15 @@ async def _profile_card(
     except (discord.HTTPException, discord.NotFound):
         avatar = None
 
+    try:
+        reactions = await bot.db.user_reactions(guild.id, member.id)
+    except Exception as exc:  # the card still has the emojis in messages
+        print(f"/stats: could not read reactions: {exc!r}")
+        reactions = []
+    profile.emojis = emojis.top(profile.written_emojis, reactions)
+    custom = [use.key for use in profile.emojis if use.custom]
+    images = await asyncio.gather(*(people.custom_emoji(bot, key) for key in custom))
+
     png = await asyncio.to_thread(
         card.render,
         profile,
@@ -165,6 +174,7 @@ async def _profile_card(
         names=names,
         channel_names=channel_names,
         avatar=avatar,
+        emoji_images={key: data for key, data in zip(custom, images) if data},
         generated=datetime.now(timezone.utc),
         lang=lang,
     )

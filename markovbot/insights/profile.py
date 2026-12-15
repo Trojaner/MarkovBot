@@ -39,6 +39,7 @@ import numpy as np
 
 from ..mirror import STATE_EMBEDDED, Snapshot
 from .data import EPOCH, MICROS_PER_DAY, MICROS_PER_HOUR, local_micros
+from .emojis import EmojiCounts, EmojiUse, in_messages
 
 if TYPE_CHECKING:
     from ..mirror import Mirror
@@ -215,6 +216,8 @@ class Profile:
     semantic_range: float | None = None
     quote: str | None = None
     quote_time: datetime | None = None
+    written_emojis: EmojiCounts = field(default_factory=EmojiCounts)
+    emojis: list[EmojiUse] = field(default_factory=list)  # most used, reactions included
     embedded: int = 0
     elapsed: float = 0.0
 
@@ -577,6 +580,7 @@ class ProfileEngine:
             catchphrases=catchphrases,
             languages=languages,
             richness=richness,
+            written_emojis=in_messages(contents),
         )
         if semantic:
             self._semantic(snap, cache, profile, rows, tz, ignored)

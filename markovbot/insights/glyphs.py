@@ -11,6 +11,7 @@ face has, and invisible ones (controls, private use), are dropped."""
 from __future__ import annotations
 
 import io
+import re
 import unicodedata
 import zipfile
 from functools import lru_cache
@@ -181,6 +182,48 @@ def _emoji_at(text: str, i: int) -> tuple[str, int] | None:
     return best[0], end
 
 
+def _shown_emoji_at(text: str, i: int, primary: str) -> tuple[str, int] | None:
+    """``_emoji_at``, without what reads as text: a lone character the
+    face itself has (an arrow, ©, a digit) stays text unless it asks for
+    emoji presentation with VS16."""
+    emoji = _emoji_at(text, i)
+    if emoji is None:
+        return None
+    end = emoji[1]
+    text_style = end < len(text) and ord(text[end]) == VS15
+    if end - i == 1 and (ord(text[i]) in coverage(primary) or text_style):
+        return None
+    return emoji
+
+
+@lru_cache(maxsize=1)
+def _emoji_start() -> re.Pattern:
+    """Where an emoji can begin; digits, # and * only as keycaps."""
+    starts = "".join(re.escape(chr(cp)) for cp in sorted(_emoji()[1]) if cp > 0x7F)
+    return re.compile(f"[{starts}]|[0-9#*](?=\ufe0f?\u20e3)")
+
+
+def find_emoji(text: str) -> list[str]:
+    """The emoji file of every emoji in ``text``, in order."""
+    if text.isascii() or not _emoji()[0]:
+        return []
+    primary = chain("sans")[0]
+    found = []
+    match = _emoji_start().search(text)
+    while match:
+        emoji = _shown_emoji_at(text, match.start(), primary)
+        if emoji is not None:
+            found.append(emoji[0])
+        match = _emoji_start().search(text, emoji[1] if emoji else match.end())
+    return found
+
+
+def emoji_file(emoji: str) -> str | None:
+    """The emoji file for a single emoji, None when Twemoji has none."""
+    found = _emoji_at(emoji, 0) if emoji else None
+    return found[0] if found and found[1] == len(emoji) else None
+
+
 @lru_cache(maxsize=512)
 def emoji_image(name: str) -> Image.Image:
     with zipfile.ZipFile(EMOJI_ZIP) as archive:
@@ -206,17 +249,11 @@ def _logical(text: str, family: str) -> tuple[tuple[str, str], ...]:
     while i < len(text):
         ch = text[i]
         cp = ord(ch)
-        emoji = _emoji_at(text, i)
+        emoji = _shown_emoji_at(text, i, primary)
         if emoji is not None:
-            name, end = emoji
-            single = end - i == 1
-            text_style = end < len(text) and ord(text[end]) == VS15
-            # A lone character the face itself has (an arrow, ©, a digit)
-            # stays text unless it asks for emoji presentation with VS16.
-            if not (single and (cp in coverage(primary) or text_style)):
-                out.append(["", name])
-                i = end
-                continue
+            name, i = emoji
+            out.append(["", name])
+            continue
         i += 1
         if cp in (ZWJ, VS15, VS16) or not _visible(ch):
             continue
@@ -247,12 +284,12 @@ def _visual(value: str) -> str:
 def clean(text: str, family: str = "sans") -> str:
     """The characters of ``text`` that can be drawn, on one line with
     single spaces; empty when nothing can be."""
-    kept = "".join(value if face else _emoji_text(value) for face, value in _logical(text, family))
+    kept = "".join(value if face else emoji_text(value) for face, value in _logical(text, family))
     return " ".join(kept.split())
 
 
 @lru_cache(maxsize=4096)
-def _emoji_text(name: str) -> str:
+def emoji_text(name: str) -> str:
     """An emoji file name back to its characters (with VS16 where it
     stood alone, so it reads as an emoji again)."""
     stem = name.rsplit("/", 1)[-1].removesuffix(".png")

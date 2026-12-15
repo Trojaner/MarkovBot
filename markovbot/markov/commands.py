@@ -9,8 +9,10 @@ import discord
 from . import generator
 from .. import embeds, i18n, importer
 from ..i18n import Strings
+from ..insights.commands import PERIOD_HELP, period_option
+from ..insights.periods import PeriodError, parse_period
 from ..semantic import userstats
-from ..util import is_blocked, safe_defer, try_message
+from ..util import ephemeral_notice, is_blocked, safe_defer, try_message
 
 if TYPE_CHECKING:
     from ..bot import MarkovBot
@@ -29,6 +31,7 @@ T = Strings({
         "This command registration was outdated and has been refreshed - please try again.",
         "Bu komutun kaydı eskimişti ve yenilendi, lütfen tekrar dene.",
     ),
+    "period_error": ("{error}\nFormats: {help}", "{error}\nÖrnek biçimler: {help}"),
     "command_error": (
         "An error occurred, please try again later.",
         "Bir hata oluştu, lütfen daha sonra tekrar dene.",
@@ -163,11 +166,19 @@ class MarkovCog(discord.Cog):
         required=False,
         default=None,
     )
+    @discord.option(
+        "period",
+        str,
+        description=period_option("new messages"),
+        required=False,
+        default=None,
+    )
     async def import_messages(
         self,
         ctx: discord.ApplicationContext,
         channel: discord.TextChannel,
         user: discord.Member | None,
+        period: str | None,
     ) -> None:
         if not await safe_defer(ctx):
             return
@@ -177,6 +188,16 @@ class MarkovCog(discord.Cog):
             denied = embeds.error(lang=lang)
             denied.description = T(lang, "permission_denied")
             await try_message(ctx.edit(embed=denied), "send permission notice")
+            return
+
+        if period:
+            lang = i18n.of(self.bot, ctx)
+            try:
+                span = parse_period(period, self.bot.config.display_timezone, lang=lang)
+            except PeriodError as exc:
+                await ephemeral_notice(ctx, T(lang, "period_error", error=exc, help=PERIOD_HELP[lang]))
+                return
+            await importer.import_period(self.bot, channel, span, ctx)
             return
 
         user_id = user.id if user else None

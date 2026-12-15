@@ -22,6 +22,31 @@ alter table messages alter column seq set default nextval('messages_seq_seq');
 alter sequence messages_seq_seq owned by messages.seq;
 create index if not exists messages_seq_index on messages (seq) where seq is not null;
 
+-- Who reacted to which message. emoji is a custom emoji's id or the
+-- character itself; the message itself may not be stored.
+create table if not exists
+    reactions (
+        message_id numeric not null,
+        user_id numeric not null,
+        emoji text not null,
+        emoji_name text not null,
+        animated boolean not null default false,
+        guild_id numeric not null,
+        channel_id numeric not null,
+        primary key (message_id, user_id, emoji)
+    );
+
+create index if not exists reactions_guild_user_index on reactions (guild_id, user_id);
+
+-- Channels with a period being read again: how far it got, and the message
+-- it stops before.
+create table if not exists
+    import_rereads (
+        channel_id numeric not null primary key,
+        last_message_id numeric not null,
+        until_message_id numeric not null
+    );
+
 create table if not exists
     pending_imports (
         channel_id numeric not null primary key,

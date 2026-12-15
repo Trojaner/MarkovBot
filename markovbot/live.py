@@ -1,7 +1,7 @@
 """Live ingestion and the "said before" detector.
 
-New messages are buffered and written in small batches (Postgres, then
-the mirror), edits re-tokenize and re-embed, deletes soft-delete. After
+New messages and reactions are buffered and written in small batches
+(Postgres, then the mirror for messages), edits re-tokenize and re-embed, deletes soft-delete. After
 downtime, channels are gap-filled from the newest message the mirror had
 before live messages started arriving.
 
@@ -25,6 +25,7 @@ import numpy as np
 from . import _native, embeds, i18n, importer
 from .i18n import Strings
 from .mirror import STATE_EMBEDDED
+from .reactions import ReactionEvent, emoji_fields
 from .semantic import backfill as semantic_backfill
 from .semantic.embedder import get_embedder
 from .util import snippet
@@ -68,6 +69,7 @@ class LiveCog(discord.Cog):
         self.bot = bot
         self.mode = bot.config.live_ingest
         self._buffer: dict[int, tuple] = {}
+        self._reactions: list[ReactionEvent] = []
         self._flush_lock = asyncio.Lock()
         self._flusher: asyncio.Task | None = None
         self._gap_task: asyncio.Task | None = None
@@ -104,12 +106,15 @@ class LiveCog(discord.Cog):
             message.content,
             message.created_at.replace(tzinfo=None),
         )
-        if self._flusher is None or self._flusher.done():
-            self._flusher = asyncio.create_task(self._flush_later())
-        if len(self._buffer) >= FLUSH_ROWS:
-            asyncio.create_task(self.flush())
+        self._schedule(len(self._buffer))
         if self.bot.config.said_before:
             asyncio.create_task(self._said_before(message))
+
+    def _schedule(self, waiting: int = 0) -> None:
+        if self._flusher is None or self._flusher.done():
+            self._flusher = asyncio.create_task(self._flush_later())
+        if waiting >= FLUSH_ROWS:
+            asyncio.create_task(self.flush())
 
     async def _flush_later(self) -> None:
         await asyncio.sleep(FLUSH_INTERVAL)
@@ -117,6 +122,7 @@ class LiveCog(discord.Cog):
 
     async def flush(self) -> None:
         async with self._flush_lock:
+            await self._flush_reactions()
             if not self._buffer:
                 return
             await self.bot.mirror.loaded.wait()
@@ -133,6 +139,58 @@ class LiveCog(discord.Cog):
                 self._buffer.pop(row[0], None)
         if self.bot.config.semantic_auto_embed and self.bot.semantic.ready:
             semantic_backfill.kick(self.bot)
+
+    async def _flush_reactions(self) -> None:
+        events = list(self._reactions)
+        if not events:
+            return
+        try:
+            await self.bot.db.apply_reactions(events)
+        except Exception as exc:
+            print(f"Live ingest: reactions not written ({exc!r}); retrying later")
+            asyncio.get_running_loop().call_later(FLUSH_INTERVAL, self._schedule)
+            return
+        del self._reactions[: len(events)]
+
+    def _reacted(self, payload, *, user_id: int | None = None, emoji=None, removed: bool) -> None:
+        if self.mode == "off" or payload.guild_id is None:
+            return
+        if (
+            self.mode != "all"
+            and (payload.guild_id, payload.channel_id) not in self.bot.mirror.channels
+        ):
+            return
+        self._reactions.append(
+            ReactionEvent(
+                payload.message_id,
+                payload.guild_id,
+                payload.channel_id,
+                user_id,
+                removed=removed,
+                **(emoji_fields(emoji) if emoji is not None else {}),
+            )
+        )
+        self._schedule(len(self._reactions))
+
+    @discord.Cog.listener()
+    async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
+        if payload.member is not None and payload.member.bot:
+            return
+        self._reacted(payload, user_id=payload.user_id, emoji=payload.emoji, removed=False)
+
+    @discord.Cog.listener()
+    async def on_raw_reaction_remove(self, payload: discord.RawReactionActionEvent) -> None:
+        self._reacted(payload, user_id=payload.user_id, emoji=payload.emoji, removed=True)
+
+    @discord.Cog.listener()
+    async def on_raw_reaction_clear(self, payload: discord.RawReactionClearEvent) -> None:
+        self._reacted(payload, removed=True)
+
+    @discord.Cog.listener()
+    async def on_raw_reaction_clear_emoji(
+        self, payload: discord.RawReactionClearEmojiEvent
+    ) -> None:
+        self._reacted(payload, emoji=payload.emoji, removed=True)
 
     @discord.Cog.listener()
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:

@@ -28,6 +28,10 @@ T = Strings({
     "peak_hour": ("peak hour", "en yoğun saat"),
     "median_reply": ("median reply", "ortanca yanıt"),
     "day_streak": ("day streak", "günlük seri"),
+    "top_emojis": ("Top emojis", "En çok kullandığı emojiler"),
+    "emoji_times": ("{count} times", "{count} kez"),
+    "emoji_messages": ("{count} in messages", "mesajlarda {count}"),
+    "emoji_reactions": ("{count} as reactions", "tepki olarak {count}"),
     "footer": ("/stats  ·  {when}  ·  times in {tz}", "/stats  ·  {when}  ·  saatler {tz}"),
     "voice": ("Voice", "Üslup"),
     "what_they_say": ("What they say", "Ne diyor"),
@@ -370,6 +374,23 @@ class Canvas:
         mask = mask.resize((px, px), Image.LANCZOS)
         self.image.paste(image, (self.s(x), self.s(y)), mask)
 
+    def picture(self, data: bytes | None, x: float, y: float, size: float) -> bool:
+        """An image fitted into a ``size`` square; False when there is none
+        to draw."""
+        if not data:
+            return False
+        px = self.s(size)
+        try:
+            image = Image.open(io.BytesIO(data)).convert("RGBA")
+            scale = px / max(image.size)
+            image = image.resize(tuple(max(1, round(side * scale)) for side in image.size), Image.LANCZOS)
+        except Exception:
+            return False
+        left = self.s(x) + (px - image.width) // 2
+        top = self.s(y) + (px - image.height) // 2
+        self.image.paste(image, (left, top), image)
+        return True
+
 
 def _mix(a: str, b: str, t: float) -> tuple[int, int, int]:
     ca = tuple(int(a[i : i + 2], 16) for i in (1, 3, 5))
@@ -402,6 +423,7 @@ def render(
     names: dict[int, str] | None = None,
     channel_names: dict[int, str] | None = None,
     avatar: bytes | None = None,
+    emoji_images: dict[str, bytes] | None = None,
     generated: datetime | None = None,
     lang: str = "en",
 ) -> bytes:
@@ -416,6 +438,7 @@ def render(
         return clean(names.get(uid) or "") or T(lang, "user", tail=str(uid)[-4:])
 
     left = _identity(c, p, display_name, guild_name, avatar)
+    left = _emojis(c, p, left, emoji_images or {})
     middle = _voice(c, p, COL_B[0], 50, COL_B[1])
     right = 50
     if p.topics or p.quote or p.twin:
@@ -468,6 +491,36 @@ def _identity(c: Canvas, p: Profile, display_name: str, guild_name: str, avatar:
         c.text((x, y + 50), value, "serif", 54, INK, anchor="ls")
         _eyebrow(c, x + c.measure(value, "serif", 54) + 14, y + 44, label, MUTED, anchor="ls", size=11.5)
         y += 64
+    return y
+
+
+def _emojis(c: Canvas, p: Profile, y: float, images: dict[str, bytes]) -> float:
+    """The most used emojis: how often, and how that splits between
+    messages and reactions."""
+    if not p.emojis:
+        return y
+    lang = c.lang
+    x, w = COL_A
+    y += 24
+    _eyebrow(c, x, y, T(lang, "top_emojis"))
+    y += 28
+    for use in p.emojis:
+        offset = 58
+        if not c.picture(images.get(use.key), x, y + 2, 40):
+            label = c.fit(f":{use.name}:" if use.custom else use.name, 150, "sans", 18 if use.custom else 36, weight=500)
+            size = 18 if use.custom else 36
+            c.text((x, y + 34), label, "sans", size, INK, weight=500, anchor="ls")
+            offset = max(offset, c.measure(label, "sans", size, weight=500) + 18)
+        times = T(lang, "emoji_times", count=i18n.num(lang, use.total))
+        c.text((x + offset, y + 34), times, "serif", 34, INK, anchor="ls")
+        parts = [
+            T(lang, key, count=i18n.num(lang, n))
+            for key, n in (("emoji_messages", use.in_messages), ("emoji_reactions", use.as_reactions))
+            if n
+        ]
+        room = w - offset - c.measure(times, "serif", 34) - 16
+        c.text((x + w, y + 32), c.fit("  ·  ".join(parts), room, "sans", 13.5), "sans", 13.5, MUTED, anchor="rs")
+        y += 52
     return y
 
 

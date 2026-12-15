@@ -168,6 +168,18 @@ class MarkovBot(discord.Bot):
             await asyncio.sleep(IMPORT_RESUME_INTERVAL)
 
     async def _resume_pending_imports(self) -> None:
+        for channel_id, after_id, until_id in await self.db.list_rereads():
+            if channel_id in self.active_imports:
+                continue
+            channel = self.get_channel(channel_id)
+            if not isinstance(channel, discord.TextChannel):
+                print(f"Dropping the re-read of unavailable channel {channel_id}.")
+                await self.db.finish_reread(channel_id)
+                continue
+            print(f"Resuming the re-read of #{channel.name}.")
+            asyncio.create_task(
+                importer.run_import(self, channel, after_id=after_id, until_id=until_id)
+            )
         if not self.import_state_ok:
             return
         for channel_id, user_id in await self.db.list_pending_imports():

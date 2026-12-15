@@ -3,6 +3,7 @@ from datetime import datetime
 import numpy as np
 
 from markovbot.insights import card
+from markovbot.insights.emojis import EmojiUse
 from markovbot.insights.profile import (
     CAPS,
     EMOJI,
@@ -83,10 +84,12 @@ def test_card_renders():
         lately=[("goy", 5)], catchphrases=[("ney", 12)], languages=[("tr", 0.9), ("en", 0.1)],
         richness=900.0, topics=[TopicShare("oyun · maç", 0.3, 0.4, "")], twin=(5, 0.3),
         distinctiveness=40.0, semantic_range=60.0, quote="Bu bir deneme mesajıdır 🎉 gerçekten", embedded=500,
+        emojis=[EmojiUse("42", "pepe", True, 980, 224), EmojiUse("43", "gone", True, 0, 60), EmojiUse("x", "😂", False, 31, 0)],
     )
     for lang in ("en", "tr"):
         png = card.render(
-            profile, display_name="Tester 🎮", guild_name="Guild", names={5: "Ayşe"}, channel_names={7: "genel"}, lang=lang
+            profile, display_name="Tester 🎮", guild_name="Guild", names={5: "Ayşe"}, channel_names={7: "genel"}, lang=lang,
+            emoji_images={"42": b"not an image"},
         )
         assert png.startswith(b"\x89PNG")
 

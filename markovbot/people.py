@@ -148,3 +148,18 @@ async def avatar(found: Any, size: int = 128) -> bytes | None:
     if key:
         _remember(_avatars, key, data, MAX_AVATARS)
     return data
+
+
+async def custom_emoji(bot: "MarkovBot", emoji_id: str) -> bytes | None:
+    """A custom emoji's image (an animated one's first frame), cached with
+    the avatars; None when it is gone."""
+    url = f"{discord.Asset.BASE}/emojis/{emoji_id}.png?size=128"
+    hit, data = _recall(_avatars, url)
+    if hit:
+        return data
+    try:
+        data = await bot.http.get_from_cdn(url)
+    except Exception:
+        return None
+    _remember(_avatars, url, data, MAX_AVATARS)
+    return data

@@ -130,6 +130,31 @@ def _attachment(attachment: Any) -> dict:
     return found
 
 
+def _poll_media(media: Any) -> dict:
+    found: dict[str, Any] = {"text": media.text}
+    emoji = media.emoji
+    if isinstance(emoji, (str, dict)):
+        found["emoji"] = {"name": emoji} if isinstance(emoji, str) else emoji
+    elif emoji is not None:
+        found["emoji"] = {"name": emoji.name}
+        if emoji.id:
+            found["emoji"] |= {"id": str(emoji.id), "animated": emoji.animated}
+    return found
+
+
+def _poll(poll: Any) -> dict:
+    """Pycord 2.8's own ``Poll.to_dict`` raises on a poll with results,
+    puts answer ids in tuples and leaves out custom emojis' names."""
+    return {
+        "question": _poll_media(poll.question),
+        "answers": [{"answer_id": a.id, "poll_media": _poll_media(a.media)} for a in poll.answers],
+        "expiry": poll._expiry,  # as Discord sent it; ``expiry`` is parsed
+        "allow_multiselect": poll.allow_multiselect,
+        "layout_type": poll.layout_type.value,
+        "results": poll.results and poll.results.to_dict(),
+    }
+
+
 def raw_of(message: Any) -> dict:
     """A Pycord message in the shape Discord sends."""
 
@@ -184,7 +209,7 @@ def raw_of(message: Any) -> dict:
         }
     poll = getattr(message, "poll", None)
     if poll is not None:
-        raw["poll"] = poll.to_dict()
+        raw["poll"] = _poll(poll)
     if getattr(message, "application_id", None):
         raw["application_id"] = str(message.application_id)
     interaction = getattr(message, "interaction_metadata", None)

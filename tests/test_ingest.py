@@ -447,15 +447,18 @@ def test_a_message_the_bot_receives_is_kept_like_one_a_client_sends():
         "components": [{"type": 1, "components": [{"type": 2, "style": 5, "label": "Open", "url": "https://example.com"}]}],
         "reactions": [{"count": 2, "me": False, "me_burst": False, "burst_colors": [], "emoji": {"id": None, "name": "👍"},
                        "count_details": {"normal": 2, "burst": 0}}],
-        "poll": {"question": {"text": "q"}, "answers": [{"answer_id": 1, "poll_media": {"text": "x"}}],
-                 "expiry": None, "allow_multiselect": False, "layout_type": 1},
+        "poll": {"question": {"text": "Film mi dizi mi?"}, "answers": [
+                     {"answer_id": 1, "poll_media": {"text": "Film", "emoji": {"id": None, "name": "🎬"}}},
+                     {"answer_id": 2, "poll_media": {"text": "Dizi", "emoji": {"id": "3", "name": "dizi", "animated": True}}}],
+                 "expiry": "2024-05-02T10:00:00+00:00", "allow_multiselect": False, "layout_type": 1,
+                 "results": {"is_finalized": True, "answer_counts": [{"id": 2, "count": 4, "me_voted": False}]}},
     }
     message = discord.Message(state=state, channel=place, data=raw)
     stored = messages.row_of(message)
     mine, theirs = json.loads(stored.metadata), json.loads(messages.metadata_of(raw))
     assert (stored.type, stored.kind, stored.content) == (19, PERSON, "bak <@&1558771601657303777>")
     assert mine.keys() == theirs.keys()
-    for key in ("mentions", "mention_roles", "pinned", "stickers"):
+    for key in ("mentions", "mention_roles", "pinned", "stickers", "poll"):
         assert mine[key] == theirs[key], key
     for key in ("attachments", "reference", "embeds"):
         sent = theirs[key][0] if isinstance(theirs[key], list) else theirs[key]

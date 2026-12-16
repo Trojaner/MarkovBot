@@ -111,8 +111,9 @@ create table if not exists
         primary key (message_id, emoji)
     );
 
--- Custom emojis and stickers people used. stored is when the image was
--- downloaded; one that is stored without an image was gone by then.
+-- Custom emojis and stickers people used or a client's servers have. stored
+-- is when the image was downloaded; one that is stored without an image was
+-- gone by then. guild_id is the server it belongs to, where a client said so.
 create table if not exists
     custom_emojis (
         emoji_id numeric not null primary key,
@@ -131,6 +132,9 @@ create table if not exists
         image bytea null,
         stored timestamp null
     );
+
+alter table custom_emojis add column if not exists guild_id numeric null;
+alter table stickers add column if not exists guild_id numeric null;
 
 -- Channels with a period being read again: how far it got, and the message
 -- it stops before. Stopped ones failed and wait for /import with "continue".

@@ -47,6 +47,10 @@ class FakeDb:
         ids = [row[0] for row in self.rows if row[3] == channel_id]
         return max(ids) if ids else None
 
+    async def latest_message_ids(self, channel_ids):
+        found = {i: await self.latest_message_id(i) for i in channel_ids}
+        return {i: latest for i, latest in found.items() if latest}
+
     async def message_count(self, channel_id, user_id=None):
         return sum(1 for row in self.rows if row[3] == channel_id)
 
@@ -244,6 +248,39 @@ def test_emojis_and_stickers_are_kept_from_messages_and_reactions():
         await client.post("/api/reactions", json=body, headers=AUTH)
         assert sorted(bot.db.emojis) == [Emoji(43, "kek", False), Emoji(44, "cat", True), Emoji(420000000000000000, "pepe", False)]
         assert bot.db.stickers == [Sticker(7001, "wave", 3)]
+    run(test)
+
+
+def test_a_servers_own_list_names_emojis_and_says_where_they_belong():
+    async def test(client, bot):
+        async def send(**body):
+            return await client.post("/api/expressions", json=body, headers=AUTH)
+
+        await client.post("/api/messages", json={"messages": [message(1, content="<:old:420000000000000000>")]}, headers=AUTH)
+        lists = {"emojis": [{"id": "420000000000000000", "name": "new", "animated": False, "guild_id": "10"}],
+                 "stickers": [{"id": "7001", "name": "wave", "format_type": 4, "guild_id": "10"}]}
+        assert (await client.post("/api/expressions", json=lists)).status == 401
+        assert await (await send(**lists)).json() == {"received": 2, "saved": 2}
+        assert await (await send(**lists)).json() == {"received": 2, "saved": 0}
+        # An old message spells the emoji's former name.
+        await client.post("/api/messages", json={"messages": [message(2, content="<:old:420000000000000000>")]}, headers=AUTH)
+        assert bot.db.emojis == [Emoji(420000000000000000, "old", False), Emoji(420000000000000000, "new", False, 10)]
+        assert bot.db.stickers == [Sticker(7001, "wave", 4, 10)]
+        for bad in ({"emojis": [{"id": "1", "name": "x"}]}, {"stickers": [{"id": "1", "name": "x", "guild_id": "10", "format_type": 9}]},
+                    {"emojis": "x"}, {"emojis": [{"id": "1", "name": "", "guild_id": "10"}]}):
+            assert (await send(**bad)).status == 400
+    run(test)
+
+
+def test_newest_messages_of_many_channels():
+    async def test(client, bot):
+        sent = [message(5), message(7), message(6, channel_id="21")]
+        await client.post("/api/messages", json={"messages": sent}, headers=AUTH)
+        assert (await client.post("/api/channels/latest", json={"channel_ids": ["20"]})).status == 401
+        response = await client.post("/api/channels/latest", json={"channel_ids": ["20", "21", "22"]}, headers=AUTH)
+        assert await response.json() == {"latest": {"20": "7", "21": "6"}}
+        for bad in ({}, {"channel_ids": ["x"]}, {"channel_ids": ["1"] * 1001}):
+            assert (await client.post("/api/channels/latest", json=bad, headers=AUTH)).status == 400
     run(test)
 
 

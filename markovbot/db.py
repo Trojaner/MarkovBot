@@ -142,9 +142,10 @@ MIGRATIONS = (
     " image bytea NULL,"
     " stored timestamp NOT NULL DEFAULT now(),"
     " PRIMARY KEY (user_id, guild_id, hash))",
-    # Custom emojis and stickers people used (expressions.py). ``stored`` is
-    # when the image was downloaded; one that is stored without an image
-    # was gone from Discord by then.
+    # Custom emojis and stickers people used or a client's servers have
+    # (expressions.py). ``stored`` is when the image was downloaded; one
+    # that is stored without an image was gone from Discord by then.
+    # ``guild_id`` is the server it belongs to, where a client said so.
     "CREATE TABLE IF NOT EXISTS custom_emojis ("
     " emoji_id numeric NOT NULL PRIMARY KEY,"
     " name text NOT NULL,"
@@ -158,6 +159,8 @@ MIGRATIONS = (
     " format smallint NOT NULL,"
     " image bytea NULL,"
     " stored timestamp NULL)",
+    "ALTER TABLE custom_emojis ADD COLUMN IF NOT EXISTS guild_id numeric NULL",
+    "ALTER TABLE stickers ADD COLUMN IF NOT EXISTS guild_id numeric NULL",
 )
 
 SEMANTIC_MIGRATIONS = (
@@ -369,25 +372,27 @@ class Database:
 
     # --------------------------------------------------------- expressions
 
-    async def load_expressions(self) -> tuple[list[int], list[int]]:
-        """The ids of every stored custom emoji and sticker."""
+    async def load_expressions(self) -> tuple[list[tuple], list[tuple]]:
+        """Every stored custom emoji and sticker as (id, name, server)."""
         pool = await self.pool()
-        emojis = await pool.fetch("SELECT emoji_id::int8 FROM custom_emojis")
-        stickers = await pool.fetch("SELECT sticker_id::int8 FROM stickers")
-        return [row[0] for row in emojis], [row[0] for row in stickers]
+        emojis = await pool.fetch("SELECT emoji_id::int8, name, guild_id::int8 FROM custom_emojis")
+        stickers = await pool.fetch("SELECT sticker_id::int8, name, guild_id::int8 FROM stickers")
+        return [tuple(row) for row in emojis], [tuple(row) for row in stickers]
 
     async def save_expressions(self, emojis: "list[Emoji]", stickers: "list[Sticker]") -> None:
         pool = await self.pool()
         if emojis:
             await pool.executemany(
-                "INSERT INTO custom_emojis (emoji_id, name, animated) VALUES ($1, $2, $3)"
-                " ON CONFLICT DO NOTHING",
+                "INSERT INTO custom_emojis (emoji_id, name, animated, guild_id) VALUES ($1, $2, $3, $4)"
+                " ON CONFLICT (emoji_id) DO UPDATE SET name = excluded.name, guild_id = excluded.guild_id"
+                " WHERE excluded.guild_id IS NOT NULL",
                 emojis,
             )
         if stickers:
             await pool.executemany(
-                "INSERT INTO stickers (sticker_id, name, format) VALUES ($1, $2, $3)"
-                " ON CONFLICT DO NOTHING",
+                "INSERT INTO stickers (sticker_id, name, format, guild_id) VALUES ($1, $2, $3, $4)"
+                " ON CONFLICT (sticker_id) DO UPDATE SET name = excluded.name, guild_id = excluded.guild_id"
+                " WHERE excluded.guild_id IS NOT NULL",
                 stickers,
             )
 
@@ -560,6 +565,17 @@ class Database:
                 channel_id,
             )
         return int(row["message_id"]) if row else None
+
+    async def latest_message_ids(self, channel_ids: list[int]) -> dict[int, int]:
+        """The newest stored message of each channel that has any."""
+        pool = await self.pool()
+        rows = await pool.fetch(
+            "SELECT c.id::int8, m.message_id::int8 FROM unnest($1::numeric[]) AS c (id)"
+            " CROSS JOIN LATERAL (SELECT message_id FROM messages"
+            " WHERE channel_id = c.id ORDER BY time DESC LIMIT 1) m",
+            channel_ids,
+        )
+        return {row[0]: row[1] for row in rows}
 
     async def message_count(
         self, channel_id: int, user_id: int | None = None

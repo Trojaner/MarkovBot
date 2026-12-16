@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
 
-from . import api_commands, api_context, i18n, messages, profiles, reactions
+from . import api_commands, api_context, expressions, i18n, messages, profiles, reactions
 from .insights.periods import parse_period
 from .markov import generator
 from .reactions import ReactionCount, ReactionEvent
@@ -44,6 +44,8 @@ MAX_BODY_BYTES = 8 * 1024 * 1024
 MAX_AUTHORS = 25
 MAX_DELETIONS_PER_REQUEST = 1000
 MAX_PROFILES_PER_REQUEST = 1000
+MAX_EXPRESSIONS_PER_REQUEST = 1000
+MAX_CHANNELS_PER_REQUEST = 1000
 MIN_KEY_LENGTH = 24
 
 BOT_KEY = web.AppKey("bot", Any)
@@ -203,6 +205,36 @@ def _emoji(value: Any) -> dict:
     return {"emoji": name, "name": name}
 
 
+def parse_expressions(payload: Any) -> tuple[list[expressions.Emoji], list[expressions.Sticker]]:
+    """A server's custom emojis and stickers, each with its ``guild_id``."""
+    if not isinstance(payload, dict):
+        raise BadRequest("body must be an object")
+    found: dict[str, list] = {}
+    for key in ("emojis", "stickers"):
+        items = payload.get(key, [])
+        if not isinstance(items, list) or len(items) > MAX_EXPRESSIONS_PER_REQUEST:
+            raise BadRequest(f"{key} must be a list of at most {MAX_EXPRESSIONS_PER_REQUEST}")
+        found[key] = []
+        for index, item in enumerate(items):
+            try:
+                if not isinstance(item, dict):
+                    raise BadRequest("must be an object")
+                name = item.get("name")
+                if not isinstance(name, str) or not name or len(name) > MAX_EMOJI_LENGTH:
+                    raise BadRequest(f"name must be a string of 1-{MAX_EMOJI_LENGTH} characters")
+                item_id, guild_id = _snowflake(item.get("id"), "id"), _snowflake(item.get("guild_id"), "guild_id")
+                name = name.replace("\0", "")
+                if key == "emojis":
+                    found[key].append(expressions.Emoji(item_id, name, item.get("animated") is True, guild_id))
+                    continue
+                if item.get("format_type") not in (1, 2, 3, 4):
+                    raise BadRequest("format_type must be 1-4")
+                found[key].append(expressions.Sticker(item_id, name, int(item["format_type"]), guild_id))
+            except BadRequest as error:
+                raise BadRequest(f"{key}[{index}]: {error}") from None
+    return found["emojis"], found["stickers"]
+
+
 def parse_reactions(payload: Any) -> list[ReactionEvent]:
     """Validates a reactions body, keeping its order. A removal may leave
     out ``user_id`` (everyone) and ``emoji`` (every emoji)."""
@@ -282,6 +314,24 @@ async def _channel(request: web.Request) -> web.Response:
         "count": count,
         "latest_message_id": None if latest is None else str(latest),
     })
+
+
+async def _latest(request: web.Request) -> web.Response:
+    """The newest stored message of many channels at once, so a client can
+    tell which of them have messages it never saw."""
+    bot: MarkovBot = request.app[BOT_KEY]
+    try:
+        payload = await request.json()
+        ids = payload.get("channel_ids") if isinstance(payload, dict) else None
+        if not isinstance(ids, list) or len(ids) > MAX_CHANNELS_PER_REQUEST:
+            raise BadRequest(f"channel_ids must be a list of at most {MAX_CHANNELS_PER_REQUEST}")
+        channel_ids = [_snowflake(value, "channel_ids") for value in ids]
+    except BadRequest as error:
+        return web.json_response({"error": str(error)}, status=400)
+    except ValueError:
+        return web.json_response({"error": "body must be JSON"}, status=400)
+    latest = await bot.db.latest_message_ids(channel_ids) if channel_ids else {}
+    return web.json_response({"latest": {str(channel): str(message) for channel, message in latest.items()}})
 
 
 async def _authors(request: web.Request) -> web.Response:
@@ -388,6 +438,18 @@ async def _profiles(request: web.Request) -> web.Response:
         return web.json_response({"error": "body must be JSON"}, status=400)
     await bot.profiles.save(users, members)
     return web.json_response({"users": len(users), "members": len(members)})
+
+
+async def _expressions(request: web.Request) -> web.Response:
+    bot: MarkovBot = request.app[BOT_KEY]
+    try:
+        emojis, stickers = parse_expressions(await request.json())
+    except BadRequest as error:
+        return web.json_response({"error": str(error)}, status=400)
+    except ValueError:
+        return web.json_response({"error": "body must be JSON"}, status=400)
+    saved = await bot.expressions.save(emojis, stickers)
+    return web.json_response({"received": len(emojis) + len(stickers), "saved": saved})
 
 
 async def _reactions(request: web.Request) -> web.Response:
@@ -548,9 +610,11 @@ def create_app(bot: "MarkovBot", key: str) -> web.Application:
     app.router.add_get("/api/health", _health)
     app.router.add_get("/api/channels/{channel_id}", _channel)
     app.router.add_get("/api/channels/{channel_id}/authors", _authors)
+    app.router.add_post("/api/channels/latest", _latest)
     app.router.add_post("/api/messages", _ingest)
     app.router.add_post("/api/deletions", _deletions)
     app.router.add_post("/api/profiles", _profiles)
+    app.router.add_post("/api/expressions", _expressions)
     app.router.add_post("/api/reactions", _reactions)
     app.router.add_post("/api/reactions/known", _known_reactions)
     app.router.add_post("/api/period", _period)

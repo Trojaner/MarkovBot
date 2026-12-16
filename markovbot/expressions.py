@@ -1,7 +1,9 @@
-"""The custom emojis and stickers people use, with their images.
+"""Custom emojis and stickers, with their images.
 
-They come along with what is stored anyway: the text and metadata of every
-message (``messages.store``) and the reactions (``reactions.store``). The
+Those people use come along with what is stored anyway: the text and
+metadata of every message (``messages.store``) and the reactions
+(``reactions.store``). A client also sends the whole lists of its servers
+(the ingestion API), which say where each one belongs. The
 images are downloaded from Discord's CDN once each and kept in the
 database (``run_images``), since a deleted emoji or sticker takes its
 image with it sooner or later."""
@@ -36,12 +38,14 @@ class Emoji(NamedTuple):
     id: int
     name: str
     animated: bool
+    guild_id: int | None = None  # known from a server's own list only
 
 
 class Sticker(NamedTuple):
     id: int
     name: str
     format: int
+    guild_id: int | None = None
 
 
 def _id(value: Any) -> int | None:
@@ -97,35 +101,47 @@ def in_metadata(value: Any) -> tuple[list[Emoji], list[Sticker]]:
 
 class Expressions:
     """Which emojis and stickers are stored, held in memory so that only
-    new ones are written."""
+    new ones are written, and those a server renamed."""
 
     def __init__(self, db: Any) -> None:
         self._db = db
-        self._emojis: set[int] = set()
-        self._stickers: set[int] = set()
+        self._emojis: dict[int, tuple[str, int | None]] = {}
+        self._stickers: dict[int, tuple[str, int | None]] = {}
         self.images_due = asyncio.Event()
 
     async def load(self) -> None:
         emojis, stickers = await self._db.load_expressions()
-        self._emojis.update(emojis)
-        self._stickers.update(stickers)
+        self._emojis = {emoji_id: (name, guild_id) for emoji_id, name, guild_id in emojis}
+        self._stickers = {sticker_id: (name, guild_id) for sticker_id, name, guild_id in stickers}
         print(f"Expressions: {len(self._emojis)} custom emojis, {len(self._stickers)} stickers.")
 
-    async def _try_save(self, emojis: Iterable[Emoji], stickers: Iterable[Sticker]) -> None:
-        new_emojis = {emoji.id: emoji for emoji in emojis if emoji.id not in self._emojis}
-        new_stickers = {sticker.id: sticker for sticker in stickers if sticker.id not in self._stickers}
+    async def save(self, emojis: Iterable[Emoji], stickers: Iterable[Sticker]) -> int:
+        """Write the new and changed ones; returns how many. A message may
+        carry an emoji's old name, so only a server's list renames one."""
+
+        def changed(items: Iterable[Any], known: dict) -> dict:
+            return {
+                item.id: item for item in items
+                if item.id not in known
+                or (item.guild_id is not None and known[item.id] != (item.name, item.guild_id))
+            }
+
+        new_emojis, new_stickers = changed(emojis, self._emojis), changed(stickers, self._stickers)
         if not new_emojis and not new_stickers:
-            return
+            return 0
+        await self._db.save_expressions(list(new_emojis.values()), list(new_stickers.values()))
+        for new, known in ((new_emojis, self._emojis), (new_stickers, self._stickers)):
+            known.update((item.id, (item.name, item.guild_id)) for item in new.values())
+        self.images_due.set()
+        return len(new_emojis) + len(new_stickers)
+
+    async def _try_save(self, emojis: Iterable[Emoji], stickers: Iterable[Sticker]) -> None:
         try:
-            await self._db.save_expressions(list(new_emojis.values()), list(new_stickers.values()))
+            await self.save(emojis, stickers)
         except Exception as exc:
             # The message they came with is stored, and they are written
             # the next time someone uses them.
             print(f"Could not store emojis and stickers: {exc!r}")
-            return
-        self._emojis.update(new_emojis)
-        self._stickers.update(new_stickers)
-        self.images_due.set()
 
     async def from_messages(self, rows: "Iterable[MessageRow]") -> None:
         emojis: list[Emoji] = []

@@ -19,7 +19,7 @@ HEART = NS(id=None, name="❤️")
 class FakeDb:
     def __init__(self):
         self.messages, self.events, self.down = [], [], False
-        self.rereads, self.pending, self.newest = {}, [], None
+        self.rereads, self.stopped, self.pending, self.newest = {}, set(), [], None
 
     async def insert_messages(self, rows):
         self.messages.extend(rows)
@@ -27,14 +27,24 @@ class FakeDb:
     async def latest_message_id(self, channel_id, user_id=None):
         return self.newest
 
-    async def save_reread(self, channel_id, last_message_id, until_message_id):
-        self.rereads[channel_id] = (last_message_id, until_message_id)
+    async def save_reread(self, channel_id, last_message_id, until_message_id, label):
+        self.rereads[channel_id] = (last_message_id, until_message_id, label)
+        self.stopped.discard(channel_id)
+
+    async def stop_reread(self, channel_id):
+        self.stopped.add(channel_id)
+
+    async def get_reread(self, channel_id):
+        return self.rereads.get(channel_id)
+
+    async def import_started(self, channel_id, reread):
+        return None
 
     async def finish_reread(self, channel_id):
         del self.rereads[channel_id]
 
     async def list_rereads(self):
-        return [(channel_id, *span) for channel_id, span in self.rereads.items()]
+        return [(channel_id, *span) for channel_id, span in self.rereads.items() if channel_id not in self.stopped]
 
     async def add_pending_import(self, channel_id, user_id):
         self.pending.append(channel_id)
@@ -49,14 +59,19 @@ async def add_messages(rows):
     return len(rows)
 
 
+async def nothing(*_):
+    pass
+
+
 def make_bot(live_ingest="imported"):
     loaded = asyncio.Event()
     loaded.set()
     return NS(
         db=FakeDb(),
-        mirror=NS(channels={(10, 20)}, loaded=loaded, add_messages=add_messages),
+        mirror=NS(channels={(10, 20)}, loaded=loaded, add_messages=add_messages,
+                  deleted_among=lambda ids: [], missing=lambda *_: []),
         config=NS(live_ingest=live_ingest, semantic_auto_embed=False),
-        active_imports=set(), import_state_ok=False, languages={},
+        profiles=NS(save_objects=nothing, try_save=nothing), active_imports=set(), import_state_ok=False, languages={},
     )
 
 
@@ -123,6 +138,7 @@ def test_import_stores_who_reacted_and_rereads_a_message_that_failed(monkeypatch
     real_sleep = asyncio.sleep
     monkeypatch.setattr(asyncio, "sleep", lambda _: real_sleep(0))
     monkeypatch.setattr(importer.generator, "invalidate_cache", lambda: None)
+    monkeypatch.setattr(importer, "fetch_details", nothing)
     guild = NS(id=10)
     channel = NS(id=20, name="genel", guild=guild)
 
@@ -196,6 +212,7 @@ def no_waits(monkeypatch):
     real_sleep = asyncio.sleep
     monkeypatch.setattr(asyncio, "sleep", lambda _: real_sleep(0))
     monkeypatch.setattr(importer.generator, "invalidate_cache", lambda: None)
+    monkeypatch.setattr(importer, "fetch_details", nothing)
 
 
 def test_a_period_is_read_again_and_continues_after_an_outage(no_waits, monkeypatch):
@@ -210,12 +227,46 @@ def test_a_period_is_read_again_and_continues_after_an_outage(no_waits, monkeypa
         bot.import_state_ok = True
         bot.db.newest = end + 100
         await importer.import_period(bot, channel, parse_period("2024"), FakeContext())  # first + 5 fails: paused
-        (_, after_id, until_id), = await bot.db.list_rereads()
+        (_, after_id, until_id, _), = await bot.db.list_rereads()
         assert (after_id, until_id) == (first, end)
         await importer.run_import(bot, channel, after_id=after_id, until_id=until_id)
         assert starts == [first - 1, first]
         assert [event.message_id for event in bot.db.events] == [first, first + 5, end - 1]
         assert bot.db.rereads == {} and bot.db.pending == []
+    asyncio.run(run())
+
+
+def test_a_failed_period_waits_and_continues_where_it_stopped(no_waits, monkeypatch):
+    monkeypatch.setattr(importer, "IMPORT_BATCH_SIZE", 1)
+    first, end = parse_period("2024").message_ids()
+    starts = []
+    channel = make_channel([(first, 0), (first + 5, 0), (end - 1, 0)], starts)
+
+    async def run():
+        bot, ctx = make_bot(), FakeContext()
+        bot.db.newest = end + 100
+        insert = bot.db.insert_messages
+
+        async def refuse_second(rows):
+            if rows[0][0] == first + 5:
+                raise ValueError("refused")
+            await insert(rows)
+
+        bot.db.insert_messages = refuse_second
+        with pytest.raises(ValueError):
+            await importer.import_period(bot, channel, parse_period("2024"), ctx)
+        assert await bot.db.list_rereads() == []  # would fail again every few minutes
+        assert "`continue`" in ctx.sent[-1]
+
+        bot.db.insert_messages = insert
+        await importer.continue_period(bot, channel, ctx)
+        assert starts == [first - 1, first]
+        assert [row[0] for row in bot.db.messages] == [first, first + 5, end - 1]
+        assert bot.db.pending == []
+
+        await importer.continue_period(bot, channel, ctx)  # finished: nothing left
+        assert ctx.sent[-1].startswith("No unfinished period import")
+        assert len(starts) == 2
     asyncio.run(run())
 
 

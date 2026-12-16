@@ -88,7 +88,7 @@ def kick(bot: "MarkovBot") -> None:
 
 def has_unprocessed(bot: "MarkovBot") -> bool:
     snap = bot.mirror.snapshot()
-    return bool((snap.state == STATE_UNPROCESSED).any())
+    return bool(((snap.state == STATE_UNPROCESSED) & ~snap.deleted).any())
 
 
 async def run_backfill(

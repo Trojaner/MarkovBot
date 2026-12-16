@@ -7,16 +7,24 @@ everyone up again. Here a command's people are looked up together: the
 server's members in one gateway request by user id (up to 100, no
 intent needed), the rest (people who left) as users in parallel. Results
 and avatar images are kept for a while, so the next command showing the
-same people needs no requests."""
+same people needs no requests.
+
+People the gateway does not know (they left, or the bot is not in the
+server) come from the stored profiles, and Discord is only asked about
+those never seen. Avatar images come from the stored ones
+(``profiles``)."""
 
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Any
 
 import discord
+
+from . import profiles
 
 if TYPE_CHECKING:
     from .bot import MarkovBot
@@ -25,6 +33,7 @@ TTL = 600.0  # seconds a lookup or an avatar is reused
 GATEWAY_TIMEOUT = 8.0
 MAX_ENTRIES = 4096
 MAX_AVATARS = 512
+_AVATAR = re.compile(r"/(?:guilds/(\d+)/users/(\d+)/avatars|avatars/(\d+))/(\w+)\.\w+")
 
 _found: OrderedDict[tuple[int, int], tuple[float, Any]] = OrderedDict()
 _avatars: OrderedDict[str, tuple[float, bytes]] = OrderedDict()
@@ -90,6 +99,15 @@ async def _user(bot: "MarkovBot", user_id: int) -> Any:
         return None
 
 
+def stored(bot: "MarkovBot", guild: Any, user_id: int) -> Any:
+    """Someone as their stored profile describes them, or None."""
+    from .api_context import Member
+
+    known = getattr(bot, "profiles", None)
+    data = known.get(guild.id, user_id) if known is not None else None
+    return Member(guild, data) if data else None
+
+
 async def lookup_many(bot: "MarkovBot", guild: Any, user_ids) -> dict[int, Any]:
     """The member, else the user, for each id; None for ids Discord does
     not know."""
@@ -112,12 +130,18 @@ async def lookup_many(bot: "MarkovBot", guild: Any, user_ids) -> dict[int, Any]:
         return out
 
     members = await _members(guild, missing)
-    if members is None:
-        fetched = await asyncio.gather(*(_fetch_member(guild, u) for u in missing))
-        members = {u: m for u, m in zip(missing, fetched) if m is not None}
-    left = [u for u in missing if u not in members]
+    unanswered = members is None
+    members = members or {}
+    known = {u: stored(bot, guild, u) for u in missing if u not in members}
+    left = [u for u, who in known.items() if who is None]
+    if unanswered:
+        fetched = await asyncio.gather(*(_fetch_member(guild, u) for u in left))
+        members = {u: m for u, m in zip(left, fetched) if m is not None}
+        left = [u for u in left if u not in members]
     users = await asyncio.gather(*(_user(bot, u) for u in left))
-    found = {**members, **dict(zip(left, users))}
+    if getattr(bot, "profiles", None) is not None:
+        await bot.profiles.save_objects([*members.values(), *users])
+    found = {**known, **members, **dict(zip(left, users))}
     for user_id in missing:
         out[user_id] = found.get(user_id)
         _remember(_found, (guild.id, user_id), out[user_id], MAX_ENTRIES)
@@ -128,21 +152,26 @@ async def lookup(bot: "MarkovBot", guild: Any, user_id: int) -> Any:
     return (await lookup_many(bot, guild, [user_id]))[int(user_id)]
 
 
-async def avatar(found: Any, size: int = 128) -> bytes | None:
-    """The avatar image (the server avatar for members), from the cache
-    when the same image was read recently."""
+async def avatar(bot: "MarkovBot", found: Any) -> bytes | None:
+    """The avatar image (the server avatar for members), from the stored
+    ones. Discord's default avatars belong to nobody and are only cached."""
     if found is None:
         return None
     try:
-        asset = found.display_avatar.with_size(size)
+        asset = found.display_avatar.with_size(profiles.AVATAR_SIZE)
     except Exception:
         return None
     key = str(getattr(asset, "url", "") or "")
     hit, data = _recall(_avatars, key) if key else (False, None)
     if hit:
         return data
+    own = _AVATAR.search(key)
     try:
-        data = await asset.read()
+        if own and getattr(bot, "profiles", None) is not None:
+            guild_id, member_id, user_id, image = own.groups()
+            data = await profiles.load_avatar(bot, int(member_id or user_id), int(guild_id or 0), image)
+        else:
+            data = await asset.read()
     except Exception:
         return None
     if key:

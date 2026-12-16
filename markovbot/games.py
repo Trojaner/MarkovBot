@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import discord
 import numpy as np
 
-from . import embeds, i18n, people
+from . import embeds, i18n, people, profiles
 from .i18n import Strings
 from .insights import poster
 from .markov.generator import cache_loading_notice
@@ -168,7 +168,9 @@ class GuessCog(discord.Cog):
             "round_id": round_id,
             "title": T(lang, "question_title"),
             "content": content,
-            "options": [{"user_id": str(u), "name": n} for u, n in zip(options, names)],
+            "options": [
+                {"user_id": str(u), "name": n, "avatar": profiles.data_url(found[u].avatar)} for u, n in zip(options, names)
+            ],
         }
 
     async def solo_answer(self, round_id: str, player: int, choice: int) -> dict | None:
@@ -219,7 +221,7 @@ class GuessCog(discord.Cog):
         among the closest writing styles when profiles exist."""
         snap = self.bot.mirror.snapshot()
         ignored = {int(u) for u in self.bot.config.semantic_ignored_user_ids}
-        mask = (snap.guild_id == guild_id) & snap.usable & ~snap.deleted & ~snap.duplicate
+        mask = (snap.guild_id == guild_id) & snap.usable & snap.visible() & ~snap.duplicate
         rows = np.flatnonzero(mask)
         if len(rows) == 0:
             return None

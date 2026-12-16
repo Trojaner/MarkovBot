@@ -645,7 +645,7 @@ async def _avatar_bytes(bot: Any, guild: Any, user_id: int) -> bytes | None:
     and every user of a server the bot is not in, such as API servers)."""
     from .. import people as lookups
 
-    return await lookups.avatar(await lookups.lookup(bot, guild, user_id))
+    return await lookups.avatar(bot, await lookups.lookup(bot, guild, user_id))
 
 
 async def people(
@@ -659,7 +659,7 @@ async def people(
     ids = list(dict.fromkeys(int(u) for u in user_ids))
     found = await lookups.lookup_many(bot, guild, ids)
     images = await asyncio.gather(
-        *(lookups.avatar(found[u]) if avatars else asyncio.sleep(0) for u in ids)
+        *(lookups.avatar(bot, found[u]) if avatars else asyncio.sleep(0) for u in ids)
     )
     result: dict[int, Person] = {}
     for user_id, image in zip(ids, images):
@@ -671,12 +671,10 @@ async def people(
     return result
 
 
-async def member_person(member: Any) -> Person:
-    try:
-        avatar = await member.display_avatar.with_size(256).read()
-    except Exception:
-        avatar = None
-    return Person(member.display_name, avatar, handle_of(member))
+async def member_person(bot: Any, member: Any) -> Person:
+    from .. import people as lookups
+
+    return Person(member.display_name, await lookups.avatar(bot, member), handle_of(member))
 
 
 def readable(name: str, handle: str) -> str:

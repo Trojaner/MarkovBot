@@ -34,7 +34,7 @@ from ..insights.data import (
     topic_threshold,
 )
 from ..insights.periods import Period, PeriodError, parse_period
-from ..mirror import STATE_EMBEDDED, from_micros
+from ..mirror import BOT, STATE_EMBEDDED, from_micros
 from ..util import ephemeral_notice, is_blocked, safe_defer, try_message
 from .embedder import get_embedder
 
@@ -143,7 +143,7 @@ def run_search(
     each group the most similar come first, then messages without an
     embedding; ties go to the newest."""
     snap = mirror.snapshot()
-    mask = scope_mask(snap, guild_id, period, user_id=user_id)
+    mask = scope_mask(snap, guild_id, period, user_id=user_id, bots=True)
     if channel_id is not None:
         mask &= snap.channel_id == channel_id
     if user_id is None and ignored:
@@ -237,6 +237,17 @@ class SearchPages:
             )
         return self._chart
 
+    async def _webhook_names(self, snap, indices) -> dict[int, str]:
+        """A webhook goes by the name it chose for each message."""
+        ids = [int(snap.message_id[i]) for i in indices if snap.kind[i] == BOT]
+        if not ids:
+            return {}
+        try:
+            return await self.bot.db.webhook_names(ids)
+        except Exception as exc:
+            print(f"/search: could not read webhook names: {exc!r}")
+            return {}
+
     async def render(self, page: int) -> discord.File:
         lang, r, guild = self.lang, self.result, self.guild
         mirror = self.bot.mirror
@@ -247,10 +258,12 @@ class SearchPages:
         contents = await asyncio.to_thread(mirror.contents, indices)
         authors = [int(snap.user_id[i]) for i in indices]
         found = await poster.people(self.bot, guild, authors, lang)
+        webhooks = await self._webhook_names(snap, indices)
         quotes = [
             poster.Quote(
                 poster.plain(content, guild, lang)[:SNIPPET_LENGTH],
-                found[author],
+                poster.Person(webhooks[int(snap.message_id[i])])
+                if int(snap.message_id[i]) in webhooks else found[author],
                 f"{poster.channel_name(guild, int(snap.channel_id[i]))}  ·  "
                 f"{i18n.fmt_date(lang, from_micros(snap.time[i]).replace(tzinfo=timezone.utc))}",
                 "" if np.isnan(sim) else i18n.pct(lang, float(sim)),

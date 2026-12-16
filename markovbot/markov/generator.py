@@ -167,7 +167,7 @@ async def build_chain(
             (snap.guild_id == guild.id)
             & snap.usable
             & ~snap.duplicate
-            & ~snap.deleted
+            & snap.visible(user_id)
         )
         if user_id is not None:
             mask &= snap.user_id == user_id

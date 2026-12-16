@@ -22,6 +22,69 @@ alter table messages alter column seq set default nextval('messages_seq_seq');
 alter sequence messages_seq_seq owned by messages.seq;
 create index if not exists messages_seq_index on messages (seq) where seq is not null;
 
+-- Who wrote a message (kind: 0 a person, 1 a bot or webhook, 2 Discord
+-- itself) and what came with the text (metadata; null when not collected).
+-- deleted_inferred: gone when the channel was read again, not seen being
+-- deleted.
+alter table messages add column if not exists deleted boolean not null default false;
+alter table messages add column if not exists type smallint not null default 0;
+alter table messages add column if not exists kind smallint not null default 0;
+alter table messages add column if not exists metadata jsonb;
+alter table messages add column if not exists deleted_inferred boolean not null default false;
+
+-- People as Discord describes them. fetched: when an import last asked for
+-- the whole profile.
+create table if not exists
+    user_profiles (
+        user_id numeric not null primary key,
+        username text null,
+        discriminator text null,
+        global_name text null,
+        avatar text null,
+        banner text null,
+        accent_color integer null,
+        bio text null,
+        pronouns text null,
+        bot boolean null,
+        system boolean null,
+        public_flags bigint null,
+        avatar_decoration jsonb null,
+        primary_guild jsonb null,
+        collectibles jsonb null,
+        updated timestamp not null default now(),
+        fetched timestamp null
+    );
+
+-- Only for people who changed something for that server.
+create table if not exists
+    user_server_profiles (
+        guild_id numeric not null,
+        user_id numeric not null,
+        nick text null,
+        avatar text null,
+        banner text null,
+        bio text null,
+        pronouns text null,
+        avatar_decoration jsonb null,
+        roles jsonb null,
+        joined_at text null,
+        premium_since text null,
+        updated timestamp not null default now(),
+        primary key (guild_id, user_id)
+    );
+
+-- Avatar images by Discord's hash. guild_id is 0 for the account's own
+-- avatar; image is null when Discord no longer has it.
+create table if not exists
+    user_avatars (
+        user_id numeric not null,
+        guild_id numeric not null default 0,
+        hash text not null,
+        image bytea null,
+        stored timestamp not null default now(),
+        primary key (user_id, guild_id, hash)
+    );
+
 -- Who reacted to which message. emoji is a custom emoji's id or the
 -- character itself; the message itself may not be stored.
 create table if not exists
@@ -39,13 +102,19 @@ create table if not exists
 create index if not exists reactions_guild_user_index on reactions (guild_id, user_id);
 
 -- Channels with a period being read again: how far it got, and the message
--- it stops before.
+-- it stops before. Stopped ones failed and wait for /import with "continue".
 create table if not exists
     import_rereads (
         channel_id numeric not null primary key,
         last_message_id numeric not null,
-        until_message_id numeric not null
+        until_message_id numeric not null,
+        label text not null default '',
+        stopped boolean not null default false
     );
+
+alter table import_rereads add column if not exists label text not null default '';
+alter table import_rereads add column if not exists stopped boolean not null default false;
+alter table import_rereads add column if not exists started timestamp not null default now();
 
 create table if not exists
     pending_imports (

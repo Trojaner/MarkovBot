@@ -274,7 +274,7 @@ class StyleCog(discord.Cog):
             "soulmate",
             f"{T(lang, 'soulmates_kicker')}  ·  {ctx.guild.name}",
             user.display_name,
-            person=await poster.member_person(user),
+            person=await poster.member_person(self.bot, user),
             blocks=[await self._ranking(ctx, T(lang, "closest"), matches, lang)],
             lang=lang,
         )
@@ -332,7 +332,7 @@ class StyleCog(discord.Cog):
         if not await self._guard(ctx, lang, needs_embedder=False):
             return
 
-        models, building = await self.bot.semantic.style_models(ctx.guild.id)
+        models, building = await self.bot.semantic.style_models(ctx.guild.id, user.id if user else None)
         if models is None or (models.alts is None and building):
             await ephemeral_notice(ctx, T(lang, "training"))
             return

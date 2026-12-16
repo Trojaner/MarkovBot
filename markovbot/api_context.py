@@ -4,8 +4,9 @@ works with, built from what the API client knows about them.
 Commands run through the HTTP API work on markovbot's stored data for any
 server ID, whether or not the bot is a member there: what the bot cannot
 look up itself (names, avatars, channel names, the message to reply to)
-comes from the client. Where the bot does see the server, its own view
-fills in what the client did not send.
+comes from the client or, for people, from the stored profiles. Where the
+bot does see the server, its own view fills in what the client did not
+send.
 """
 
 from __future__ import annotations
@@ -16,6 +17,8 @@ from typing import TYPE_CHECKING, Any, AsyncIterator
 
 import aiohttp
 import discord
+
+from . import people
 
 if TYPE_CHECKING:
     from .bot import MarkovBot
@@ -107,11 +110,12 @@ class Asset:
 class Member:
     """A server member as the client sees them (server nickname and avatar)."""
 
-    bot = False
     system = False
 
     def __init__(self, guild: "Guild", data: dict) -> None:
         self.guild = guild
+        self.bot = data.get("bot") is True
+        self.discriminator = _text(data.get("discriminator"), "member discriminator", 8, required=False) or "0"
         self.id = _snowflake(data.get("id"), "member id")
         self.name = _text(data.get("name"), "member name", 64) or str(self.id)
         self.global_name = _text(data.get("global_name"), "member global_name", 64, required=False)
@@ -215,7 +219,9 @@ class Guild:
     def get_member(self, user_id: int) -> Member | None:
         found = self._members.get(user_id)
         if found is None and self._real is not None:
-            return self._real.get_member(user_id)
+            found = self._real.get_member(user_id)
+        if found is None:
+            found = people.stored(self._bot, self, user_id)
         return found
 
     async def fetch_member(self, user_id: int) -> Any:
@@ -223,7 +229,9 @@ class Guild:
         if found is not None:
             return found
         if self._real is not None:
-            return await self._real.fetch_member(user_id)
+            member = await self._real.fetch_member(user_id)
+            await self._bot.profiles.save_objects([member])
+            return member
         raise _Missing("member not found")
 
     def get_channel(self, channel_id: int) -> Channel | None:
@@ -240,6 +248,8 @@ def build(bot: "MarkovBot", payload: dict) -> Guild:
          "channels": [{"id", "name"}],
          "members": [{"id", "name", "global_name", "nick", "avatar_url"}],
          "messages": [{"id", "channel_id", "author_id", "content"}]}
+
+    ``members`` may be left out for people whose profile is stored.
     """
     if not isinstance(payload, dict) or not isinstance(payload.get("guild"), dict):
         raise ContextError("context.guild is required")

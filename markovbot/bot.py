@@ -12,6 +12,7 @@ from .markov.commands import MarkovCog
 from .config import Config
 from .db import Database
 from .mirror import Mirror
+from .profiles import Profiles, run_avatars
 from .semantic import backfill as semantic_backfill
 from .semantic import userstats
 from .semantic.embedder import get_embedder
@@ -54,6 +55,7 @@ class MarkovBot(discord.Bot):
         self.config = config
         self.db = Database(config.connection_string)
         self.mirror = Mirror(config, self.db)
+        self.profiles = Profiles(self.db)
         self.semantic = SemanticStore(self.db, config, self.mirror)
         self._storage_started = False
         self._stale_commands_cleaned = False
@@ -79,6 +81,11 @@ class MarkovBot(discord.Bot):
             self.languages = await self.db.guild_languages()
         except Exception as exc:  # keep English rather than not starting
             print(f"Could not load server languages: {exc!r}")
+        try:
+            await self.profiles.load()
+        except Exception as exc:  # names are then looked up on Discord
+            print(f"Could not load profiles: {exc!r}")
+        asyncio.create_task(run_avatars(self))
         self.mirror.semantic = self.semantic.available
         await self.mirror.start()
         # Synchronously after loading, before buffered live messages can
@@ -168,17 +175,17 @@ class MarkovBot(discord.Bot):
             await asyncio.sleep(IMPORT_RESUME_INTERVAL)
 
     async def _resume_pending_imports(self) -> None:
-        for channel_id, after_id, until_id in await self.db.list_rereads():
+        for channel_id, after_id, until_id, label in await self.db.list_rereads():
             if channel_id in self.active_imports:
                 continue
             channel = self.get_channel(channel_id)
             if not isinstance(channel, discord.TextChannel):
-                print(f"Dropping the re-read of unavailable channel {channel_id}.")
-                await self.db.finish_reread(channel_id)
+                print(f"Stopping the re-read of unavailable channel {channel_id}.")
+                await self.db.stop_reread(channel_id)
                 continue
             print(f"Resuming the re-read of #{channel.name}.")
             asyncio.create_task(
-                importer.run_import(self, channel, after_id=after_id, until_id=until_id)
+                importer.run_import(self, channel, after_id=after_id, until_id=until_id, label=label)
             )
         if not self.import_state_ok:
             return

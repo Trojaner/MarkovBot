@@ -133,8 +133,9 @@ def test_send_impersonation_is_captured_not_sent():
     run(generator.send_impersonation(guarded, "we are one", member=None))
     assert capture.impersonations == [
         {"text": "hello there", "user_id": "40", "hive_name": None,
+         "user": {"username": "Them", "global_name": None, "avatar": None, "bot": False},
          "reply_to": {"message_id": "99", "channel_id": "20"}},
-        {"text": "we are one", "user_id": None, "hive_name": "Guild Hive Mind", "reply_to": None},
+        {"text": "we are one", "user_id": None, "hive_name": "Guild Hive Mind", "user": None, "reply_to": None},
     ]
     assert channel.sent == []
 

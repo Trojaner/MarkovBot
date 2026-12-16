@@ -1,7 +1,8 @@
 """Live ingestion and the "said before" detector.
 
 New messages and reactions are buffered and written in small batches
-(Postgres, then the mirror for messages), edits re-tokenize and re-embed, deletes soft-delete. After
+(Postgres, then the mirror for messages), with what came along about the
+people in them. Edits re-tokenize and re-embed, deletes soft-delete. After
 downtime, channels are gap-filled from the newest message the mirror had
 before live messages started arriving.
 
@@ -22,9 +23,10 @@ from typing import TYPE_CHECKING
 import discord
 import numpy as np
 
-from . import _native, embeds, i18n, importer
+from . import _native, embeds, i18n, importer, messages
 from .i18n import Strings
-from .mirror import STATE_EMBEDDED
+from .mirror import PERSON, STATE_EMBEDDED
+from .profiles import from_message
 from .reactions import ReactionEvent, emoji_fields
 from .semantic import backfill as semantic_backfill
 from .semantic.embedder import get_embedder
@@ -68,7 +70,7 @@ class LiveCog(discord.Cog):
     def __init__(self, bot: "MarkovBot") -> None:
         self.bot = bot
         self.mode = bot.config.live_ingest
-        self._buffer: dict[int, tuple] = {}
+        self._buffer: dict[int, messages.MessageRow] = {}
         self._reactions: list[ReactionEvent] = []
         self._flush_lock = asyncio.Lock()
         self._flusher: asyncio.Task | None = None
@@ -84,13 +86,12 @@ class LiveCog(discord.Cog):
     def _ingests(self, message: discord.Message) -> bool:
         if self.mode == "off" or message.guild is None:
             return False
-        if message.author.bot or message.webhook_id is not None:
+        if message.flags.value & messages.EPHEMERAL:
             return False
-        if message.type not in (discord.MessageType.default, discord.MessageType.reply):
-            return False
-        if self.mode == "all":
-            return True
-        return (message.guild.id, message.channel.id) in self.bot.mirror.channels
+        return self._covers(message.guild.id, message.channel.id)
+
+    def _covers(self, guild_id: int, channel_id: int) -> bool:
+        return self.mode == "all" or (guild_id, channel_id) in self.bot.mirror.channels
 
     # ------------------------------------------------------- ingestion
 
@@ -98,16 +99,14 @@ class LiveCog(discord.Cog):
     async def on_message(self, message: discord.Message) -> None:
         if not self._ingests(message):
             return
-        self._buffer[message.id] = (
-            message.id,
-            message.guild.id,
-            message.author.id,
-            message.channel.id,
-            message.content,
-            message.created_at.replace(tzinfo=None),
-        )
+        row = messages.row_of(message)
+        self._buffer[message.id] = row
         self._schedule(len(self._buffer))
-        if self.bot.config.said_before:
+        people = [*message.mentions]
+        if message.webhook_id is None:
+            people.append(message.author)
+        await self.bot.profiles.save_objects(people)
+        if self.bot.config.said_before and row.kind == PERSON:
             asyncio.create_task(self._said_before(message))
 
     def _schedule(self, waiting: int = 0) -> None:
@@ -128,15 +127,18 @@ class LiveCog(discord.Cog):
             await self.bot.mirror.loaded.wait()
             rows = list(self._buffer.values())
             try:
-                await self.bot.db.insert_messages(rows)
-                await self.bot.mirror.add_messages(rows)
+                await messages.store(self.bot, rows)
             except Exception as exc:
                 print(f"Live ingest: write failed ({exc!r}); retrying later")
                 if self._flusher is None or self._flusher.done():
                     self._flusher = asyncio.create_task(self._flush_later())
                 return
             for row in rows:
-                self._buffer.pop(row[0], None)
+                # An edit may have replaced it meanwhile.
+                if self._buffer.get(row[0]) is row:
+                    del self._buffer[row[0]]
+            if self._buffer:
+                self._flusher = asyncio.create_task(self._flush_later())
         if self.bot.config.semantic_auto_embed and self.bot.semantic.ready:
             semantic_backfill.kick(self.bot)
 
@@ -174,8 +176,11 @@ class LiveCog(discord.Cog):
 
     @discord.Cog.listener()
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
-        if payload.member is not None and payload.member.bot:
-            return
+        if payload.member is not None:
+            if payload.member.bot:
+                return
+            if self.mode != "off" and self._covers(payload.guild_id, payload.channel_id):
+                await self.bot.profiles.save_objects([payload.member])
         self._reacted(payload, user_id=payload.user_id, emoji=payload.emoji, removed=False)
 
     @discord.Cog.listener()
@@ -194,12 +199,29 @@ class LiveCog(discord.Cog):
 
     @discord.Cog.listener()
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
-        content = (payload.data or {}).get("content")
-        if content is None or payload.guild_id is None:
+        data = payload.data or {}
+        content = data.get("content")
+        if content is None or payload.guild_id is None or self.mode == "off":
             return
         buffered = self._buffer.get(payload.message_id)
+        if data.get("author") and data.get("timestamp"):
+            # The whole message as it is now. Discord sends this for edits,
+            # and also when it adds a link's embed or a bot's final answer.
+            stored = buffered is not None or (
+                self.bot.mirror.loaded.is_set() and self.bot.mirror.indices_of([payload.message_id])[0] >= 0
+            )
+            if not stored or data.get("flags", 0) & messages.EPHEMERAL:
+                return
+            self._buffer[payload.message_id] = messages.MessageRow(
+                payload.message_id, payload.guild_id, int(data["author"]["id"]), payload.channel_id, content,
+                discord.utils.snowflake_time(payload.message_id).replace(tzinfo=None),
+                data.get("type", 0), messages.kind_of(data), messages.metadata_of(data),
+            )
+            self._schedule(len(self._buffer))
+            await self.bot.profiles.try_save(*from_message(payload.guild_id, data))
+            return
         if buffered is not None:
-            self._buffer[payload.message_id] = (*buffered[:4], content, buffered[5])
+            self._buffer[payload.message_id] = buffered._replace(content=content)
             return
         if not self.bot.mirror.loaded.is_set():
             return
@@ -216,10 +238,12 @@ class LiveCog(discord.Cog):
             semantic_backfill.kick(self.bot)
 
     async def _deleted(self, message_ids: list[int]) -> None:
-        for message_id in message_ids:
-            self._buffer.pop(message_id, None)
         if not self.bot.mirror.loaded.is_set():
+            for message_id in message_ids:
+                self._buffer.pop(message_id, None)
             return
+        if any(message_id in self._buffer for message_id in message_ids):
+            await self.flush()  # stored first, then marked
         known = [
             mid
             for mid, idx in zip(message_ids, self.bot.mirror.indices_of(message_ids))
@@ -289,7 +313,7 @@ class LiveCog(discord.Cog):
 
             def build() -> IdfTable:
                 rows = np.flatnonzero(
-                    (snap.guild_id == guild_id) & snap.usable & ~snap.deleted
+                    (snap.guild_id == guild_id) & snap.usable & snap.visible()
                 )
                 ids, df = mirror.corpus.word_frequencies(rows.astype(np.uint32).tolist())
                 order = np.argsort(ids)
@@ -365,7 +389,7 @@ class LiveCog(discord.Cog):
         candidates = np.flatnonzero(
             (snap.guild_id == message.guild.id)
             & (snap.state == STATE_EMBEDDED)
-            & ~snap.deleted
+            & snap.visible()
             & (snap.message_id < message.id)
         )
         if len(candidates) == 0:

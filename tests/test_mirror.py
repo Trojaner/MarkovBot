@@ -82,7 +82,7 @@ def loaded(tmp_path):
 def test_write_through_and_reload(loaded, tmp_path):
     mirror, _, idx, vectors, skipped = loaded
     assert mirror.size == 300
-    assert asyncio.run(mirror.add_messages([(1000, GUILD, 1, 1, "dup", BASE)])) == 0
+    assert asyncio.run(mirror.add_messages([(1000, GUILD, 1, 1, mirror.contents([0])[0], BASE)])) == 0
     snap = mirror.snapshot()
     assert (snap.state[idx] == 1).all() and (snap.state[skipped] == 2).all()
     assert list(mirror.indices_of([1005, 999, 1299])) == [5, -1, 299]

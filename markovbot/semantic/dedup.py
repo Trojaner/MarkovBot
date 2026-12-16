@@ -102,15 +102,17 @@ def find_duplicates(
     ``indices`` must be sorted by message_id; the rows themselves are not
     yet marked embedded in ``snap``."""
     result: list[int | None] = [None] * len(indices)
-    guilds = snap.guild_id[indices]
-    for guild_id in np.unique(guilds):
-        rows = np.flatnonzero(guilds == guild_id)
+    guilds, kinds = snap.guild_id[indices], snap.kind[indices]
+    # Only messages of one kind repeat each other: a person saying what a
+    # bot said before would otherwise drop out of the person's messages.
+    for guild_id, kind in sorted(set(zip(guilds.tolist(), kinds.tolist()))):
+        rows = np.flatnonzero((guilds == guild_id) & (kinds == kind))
         idx = indices[rows]
         ids = snap.message_id[idx]
 
         # Exact content: earliest earlier copy, resolved to its root.
         earlier = mirror.hash_targets(
-            int(guild_id), [(hashes[r], int(m)) for r, m in zip(rows, ids)]
+            guild_id, [(hashes[r], int(m)) for r, m in zip(rows, ids)], kind
         )
         first_in_batch: dict[str, tuple[int, int | None]] = {}
         for r, mid in zip(rows, ids):
@@ -132,6 +134,7 @@ def find_duplicates(
             continue
         candidates = np.flatnonzero(
             (snap.guild_id == guild_id)
+            & (snap.kind == kind)
             & (snap.state == STATE_EMBEDDED)
             & ~snap.duplicate
             & ~snap.deleted

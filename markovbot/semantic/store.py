@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
 import asyncpg
 import numpy as np
@@ -186,6 +186,10 @@ def _scan(
     return best_idx[order], best_sim[order]
 
 
+def _style_key(guild_id: int, bot_id: int | None) -> Any:
+    return guild_id if bot_id is None else (guild_id, bot_id)
+
+
 class SemanticStore:
     def __init__(self, db: "Database", config: "Config", mirror: "Mirror") -> None:
         self._db = db
@@ -198,9 +202,9 @@ class SemanticStore:
         )
         self._centroids: dict[int, Centroids] = {}
         self._centroid_locks: dict[int, asyncio.Lock] = {}
-        self._style: dict[int, StyleModels] = {}
-        self._style_tasks: dict[int, asyncio.Task] = {}
-        self._style_failed: dict[int, float] = {}
+        self._style: dict[Any, StyleModels] = {}
+        self._style_tasks: dict[Any, asyncio.Task] = {}
+        self._style_failed: dict[Any, float] = {}
         # Builds run one at a time: training is CPU and memory heavy.
         self._style_build_lock = asyncio.Lock()
 
@@ -249,12 +253,13 @@ class SemanticStore:
         channel_id: int | None = None,
         since: "datetime | None" = None,
         skip_ignored: bool = True,
+        subject: int | None = None,
     ) -> np.ndarray:
         mask = (
             (snap.guild_id == guild_id)
             & (snap.state == STATE_EMBEDDED)
             & ~snap.duplicate
-            & ~snap.deleted
+            & snap.visible(user_id, subject)
         )
         if user_id is not None:
             mask &= snap.user_id == user_id
@@ -359,7 +364,7 @@ class SemanticStore:
 
     async def counts(self, guild_id: int | None = None) -> tuple[int, int, int]:
         snap = self._mirror.snapshot()
-        mask = ~snap.deleted
+        mask = snap.visible(bots=True)
         if guild_id is not None:
             mask &= snap.guild_id == guild_id
         state = snap.state[mask]
@@ -375,14 +380,14 @@ class SemanticStore:
             (
                 (snap.guild_id == guild_id)
                 & (snap.state == STATE_EMBEDDED)
-                & ~snap.deleted
+                & snap.visible()
             ).sum()
         )
 
     async def user_counts(self, guild_id: int, user_id: int) -> tuple[int, int, int]:
         """(imported messages, embedded, duplicates) for one user."""
         snap = self._mirror.snapshot()
-        mask = (snap.guild_id == guild_id) & (snap.user_id == user_id) & ~snap.deleted
+        mask = (snap.guild_id == guild_id) & (snap.user_id == user_id) & snap.visible(user_id)
         return (
             int(mask.sum()),
             int((snap.state[mask] == STATE_EMBEDDED).sum()),
@@ -509,40 +514,46 @@ class SemanticStore:
 
     # -------------------------------------------------------- style models
 
-    def _build_style(self, snap: Snapshot, guild_id: int) -> StyleModels:
-        rows = self._filter(snap, guild_id)  # ignored users never appear
+    def _build_style(self, snap: Snapshot, guild_id: int, bot_id: int | None = None) -> StyleModels:
+        rows = self._filter(snap, guild_id, subject=bot_id)  # ignored users never appear
         texts = self._mirror.contents(rows)
         user_ids = snap.user_id[rows]
         alts = build_alt_index(
             user_ids, texts, snap.embeddings,
             min_messages=MIN_STYLE_MESSAGES, embedding_rows=rows,
         )
-        attribution = build_attribution(
+        attribution = None if bot_id is not None else build_attribution(
             user_ids, texts, min_messages=MIN_STYLE_MESSAGES
         )
         return StyleModels(attribution, alts, len(rows), time.monotonic())
 
-    def _style_stale(self, guild_id: int, models: StyleModels | None) -> bool:
-        failed = self._style_failed.get(guild_id)
+    def _style_stale(
+        self, guild_id: int, models: StyleModels | None, bot_id: int | None = None
+    ) -> bool:
+        failed = self._style_failed.get(_style_key(guild_id, bot_id))
         if failed is not None and time.monotonic() - failed < STYLE_RETRY_AFTER:
             return False
         if models is None:
             return True
-        rows = len(self._filter(self._mirror.snapshot(), guild_id))
+        rows = len(self._filter(self._mirror.snapshot(), guild_id, subject=bot_id))
         if rows >= models.rows * (1 + STYLE_REBUILD_GROWTH):
             return True
         return rows != models.rows and (
             time.monotonic() - models.built_at >= STYLE_REBUILD_AGE
         )
 
-    async def _run_style_build(self, guild_id: int) -> None:
+    async def _run_style_build(self, guild_id: int, bot_id: int | None = None) -> None:
+        key = _style_key(guild_id, bot_id)
+        extra = () if bot_id is None else (bot_id,)
         try:
             async with self._style_build_lock:
                 started = time.monotonic()
                 snap = self._mirror.snapshot()
-                models = await asyncio.to_thread(self._build_style, snap, guild_id)
-                self._style[guild_id] = models
-                self._style_failed.pop(guild_id, None)
+                models = await asyncio.to_thread(self._build_style, snap, guild_id, *extra)
+                if bot_id is not None:  # one bot's models at a time
+                    self._style = {k: m for k, m in self._style.items() if not isinstance(k, tuple)}
+                self._style[key] = models
+                self._style_failed.pop(key, None)
                 candidates = (
                     0 if models.attribution is None
                     else len(models.attribution.user_ids)
@@ -554,26 +565,32 @@ class SemanticStore:
                     f" profiles in {time.monotonic() - started:.0f}s"
                 )
         except Exception as exc:  # keep serving the previous models
-            self._style_failed[guild_id] = time.monotonic()
+            self._style_failed[key] = time.monotonic()
             print(f"Style model build failed for guild {guild_id}: {exc!r}")
         finally:
-            self._style_tasks.pop(guild_id, None)
+            self._style_tasks.pop(key, None)
 
-    def _schedule_style(self, guild_id: int) -> asyncio.Task:
-        task = self._style_tasks.get(guild_id)
+    def _schedule_style(self, guild_id: int, bot_id: int | None = None) -> asyncio.Task:
+        key = _style_key(guild_id, bot_id)
+        task = self._style_tasks.get(key)
         if task is None:
-            task = asyncio.create_task(self._run_style_build(guild_id))
-            self._style_tasks[guild_id] = task
+            task = asyncio.create_task(self._run_style_build(guild_id, bot_id))
+            self._style_tasks[key] = task
         return task
 
-    async def style_models(self, guild_id: int) -> tuple[StyleModels | None, bool]:
+    async def style_models(
+        self, guild_id: int, user_id: int | None = None
+    ) -> tuple[StyleModels | None, bool]:
         """The guild's current style models (possibly a little stale) and
         whether a build is running. Missing or stale models are rebuilt
-        in the background; callers never wait for training."""
-        models = self._style.get(guild_id)
-        if guild_id not in self._style_tasks and self._style_stale(guild_id, models):
-            self._schedule_style(guild_id)
-        return models, guild_id in self._style_tasks
+        in the background; callers never wait for training. The models
+        are of people; when ``user_id`` is a bot, of people and that bot."""
+        bot_id = user_id if user_id is not None and self._mirror.snapshot().is_bot(user_id) else None
+        key = _style_key(guild_id, bot_id)
+        models = self._style.get(key)
+        if key not in self._style_tasks and self._style_stale(guild_id, models, bot_id):
+            self._schedule_style(guild_id, bot_id)
+        return models, key in self._style_tasks
 
     async def alt_evidence(
         self, guild_id: int, index: AltIndex, user_a: int, user_b: int, *, examples: int = 2
@@ -634,6 +651,13 @@ class SemanticStore:
                 await self._schedule_style(guild_id)
 
     async def user_centroid(self, guild_id: int, user_id: int) -> np.ndarray | None:
+        snap = self._mirror.snapshot()
+        if snap.is_bot(user_id):
+            # Not among the server's profiles, which are people's.
+            rows = self._filter(snap, guild_id, user_id=user_id)
+            if len(rows) < MIN_STYLE_MESSAGES:
+                return None
+            return np.asarray(snap.embeddings[rows], dtype=np.float32).mean(axis=0)
         result = await self.centroids(guild_id)
         hits = np.flatnonzero(result.user_ids == user_id)
         return None if len(hits) == 0 else result.matrix[hits[0]]

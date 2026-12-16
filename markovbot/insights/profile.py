@@ -260,7 +260,7 @@ class ProfileEngine:
         self._lock = threading.Lock()
         self._marks = np.zeros(0, dtype=np.uint16)
         self._marked = np.zeros(0, dtype=bool)
-        self._guilds: dict[int, _GuildCache] = {}
+        self._guilds: dict[tuple[int, int | None], _GuildCache] = {}
         self._language_words = _language_words(languages)
 
     # --------------------------------------------------------- caches
@@ -281,16 +281,23 @@ class ProfileEngine:
             self._marked[missing] = True
         return self._marks[rows]
 
-    def _guild(self, snap: Snapshot, guild_id: int, semantic: bool) -> _GuildCache:
-        cache = self._guilds.get(guild_id)
+    def _guild(
+        self, snap: Snapshot, guild_id: int, semantic: bool, bot_id: int | None = None
+    ) -> _GuildCache:
+        """``bot_id`` compares a bot with the server's people. Only the
+        last bot asked about is kept."""
+        key = (guild_id, bot_id)
+        cache = self._guilds.get(key)
         now = time.monotonic()
         if cache is None or now - cache.built > GUILD_CACHE_TTL_S or cache.size > snap.size:
-            rows = np.flatnonzero((snap.guild_id == guild_id) & ~snap.deleted)
+            rows = np.flatnonzero((snap.guild_id == guild_id) & snap.visible(bot_id))
             marks = self._row_marks(rows)
             tokens = np.asarray(self.mirror.corpus.row_lengths(rows.astype(np.uint32).tolist()), dtype=np.int32)
             cache = _GuildCache(time.monotonic(), snap.size, rows, marks, tokens)
             self._richness(snap, cache)
-            self._guilds[guild_id] = cache
+            if bot_id is not None:
+                self._guilds = {k: c for k, c in self._guilds.items() if k[1] is None}
+            self._guilds[key] = cache
         if semantic and cache.centroids is None:
             self._centroids(snap, cache)
         return cache
@@ -377,7 +384,7 @@ class ProfileEngine:
         started = time.perf_counter()
         with self._lock:
             snap = self.mirror.snapshot()
-            cache = self._guild(snap, guild_id, semantic)
+            cache = self._guild(snap, guild_id, semantic, user_id if snap.is_bot(user_id) else None)
         rows_g = cache.rows
         authors = snap.user_id[rows_g]
         mine = authors == user_id

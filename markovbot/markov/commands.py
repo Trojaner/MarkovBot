@@ -32,6 +32,10 @@ T = Strings({
         "Bu komutun kaydı eskimişti ve yenilendi, lütfen tekrar dene.",
     ),
     "period_error": ("{error}\nFormats: {help}", "{error}\nÖrnek biçimler: {help}"),
+    "period_or_continue": (
+        "Use either `period` or `continue`. `continue` picks up the last period where it stopped.",
+        "`period` ya da `continue` seçeneklerinden birini kullan. `continue` son dönemi kaldığı yerden sürdürür.",
+    ),
     "command_error": (
         "An error occurred, please try again later.",
         "Bir hata oluştu, lütfen daha sonra tekrar dene.",
@@ -173,12 +177,21 @@ class MarkovCog(discord.Cog):
         required=False,
         default=None,
     )
+    @discord.option(
+        "continue",
+        bool,
+        parameter_name="resume",
+        description="Continue the channel's last period import where it stopped.",
+        required=False,
+        default=False,
+    )
     async def import_messages(
         self,
         ctx: discord.ApplicationContext,
         channel: discord.TextChannel,
         user: discord.Member | None,
         period: str | None,
+        resume: bool,
     ) -> None:
         if not await safe_defer(ctx):
             return
@@ -188,6 +201,13 @@ class MarkovCog(discord.Cog):
             denied = embeds.error(lang=lang)
             denied.description = T(lang, "permission_denied")
             await try_message(ctx.edit(embed=denied), "send permission notice")
+            return
+
+        if resume:
+            if period:
+                await ephemeral_notice(ctx, T(i18n.of(self.bot, ctx), "period_or_continue"))
+                return
+            await importer.continue_period(self.bot, channel, ctx)
             return
 
         if period:

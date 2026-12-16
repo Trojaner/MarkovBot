@@ -141,6 +141,7 @@ class Capture:
             "text": text,
             "user_id": None if member is None else str(member.id),
             "hive_name": hive_name,
+            "user": None if member is None else _account(member),
             "reply_to": None if reply_to is None else {
                 "message_id": str(reply_to.id),
                 "channel_id": str(reply_to.channel.id),
@@ -152,6 +153,18 @@ class Capture:
             "messages": [m.to_json() for m in self.messages if not m.deleted],
             "impersonations": self.impersonations,
         }
+
+
+def _account(member: Any) -> dict:
+    """The account behind a member, for a client that has not seen it."""
+    known = getattr(getattr(getattr(member, "guild", None), "_bot", None), "profiles", None)
+    user = (known.user(member.id) if known is not None else None) or {}
+    return {
+        "username": str(getattr(member, "name", None) or member.display_name),
+        "global_name": getattr(member, "global_name", None),
+        "avatar": user.get("avatar"),
+        "bot": bool(getattr(member, "bot", False)),
+    }
 
 
 def _send_kwargs(content: Any, embed: Any, embeds: Any, file: Any, files: Any, view: Any = ...) -> dict:

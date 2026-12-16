@@ -145,7 +145,7 @@ class Activity:
 def compute(
     snap: Snapshot, guild_id: int, user_id: int, period: Period, tz: str, ignored: frozenset[int] = frozenset()
 ) -> Activity | None:
-    mask = scope_mask(snap, guild_id, period)
+    mask = scope_mask(snap, guild_id, period, subject=user_id)
     rows = np.flatnonzero(mask & (snap.user_id == user_id))
     if len(rows) == 0:
         return None

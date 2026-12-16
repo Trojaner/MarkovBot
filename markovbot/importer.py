@@ -4,19 +4,27 @@ State is persisted in the ``pending_imports`` table, so an interrupted
 import resumes automatically (see MarkovBot._resume_pending_imports).
 Reading a period of a channel again keeps its position in
 ``import_rereads`` instead, since the newest stored message says nothing
-about how far that got."""
+about how far that got. One that failed keeps its position there too and
+goes on when /import is run with ``continue``.
+
+Bots' and Discord's own messages are stored too, marked as such. So are
+the people in the messages, and each author's whole profile is read once
+per import. Stored messages that Discord no longer has in the stretch an
+import read are marked as deleted."""
 
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 import aiohttp
 import discord
 
-from . import embeds, i18n, reactions
+from . import embeds, i18n, messages, reactions
 from .i18n import Strings
 from .markov import generator
+from .profiles import fetch_details
 from .semantic import backfill as semantic_backfill
 from .util import try_message
 
@@ -52,6 +60,19 @@ T = Strings({
         "No imported messages to read again for {label}.",
         "Yeniden okunacak mesaj yok ({label}).",
     ),
+    "continuing_period": (
+        "Continuing {label} where it stopped ({time}).",
+        "{label} kaldığı yerden devam ediyor ({time}).",
+    ),
+    "nothing_to_continue": (
+        "No unfinished period import in this channel. Run /import with a period to start one.",
+        "Bu kanalda yarım kalan bir dönem yok. Başlatmak için /import komutunu dönem vererek çalıştır.",
+    ),
+    "the_period": ("the period", "Dönem"),
+    "reread_stopped": (
+        "The import stopped. To go on from there, run /import for this channel with `continue` set to True.",
+        "İçe aktarma durdu. Kaldığı yerden sürdürmek için /import komutunu bu kanal için `continue` seçeneğini True yaparak çalıştır.",
+    ),
     "progress_title": ("Importing...", "İçe aktarılıyor..."),
     "progress": ("Imported messages: {count}", "İçe aktarılan mesaj sayısı: {count}"),
     "paused_title": ("Import paused", "İçe aktarma duraklatıldı"),
@@ -84,6 +105,7 @@ async def run_import(
     quiet: bool = False,
     until_id: int | None = None,
     label: str = "",
+    continued: bool = False,
 ) -> None:
     """Import a channel's history. ``ctx`` is present only when started
     interactively; resumed imports report to the logs alone.
@@ -92,7 +114,8 @@ async def run_import(
     newer messages); ``quiet`` logs only when something was imported.
     With ``until_id`` this is a re-read of stored history for what it
     lacks (reactions): from after ``after_id`` up to that message,
-    ``label`` naming the period (see import_period)."""
+    ``label`` naming the period (see import_period); ``continued`` when
+    an earlier one got as far as ``after_id``."""
     if channel.id in bot.active_imports:
         if ctx:
             await try_message(
@@ -105,15 +128,20 @@ async def run_import(
 
     bot.active_imports.add(channel.id)
     try:
-        await _run_import(bot, channel, user_id, ctx, after_id, quiet, until_id, label)
+        await _run_import(bot, channel, user_id, ctx, after_id, quiet, until_id, label, continued)
     except TRANSIENT_ERRORS:
         raise
     except Exception:
         if until_id is not None:
             try:
-                await bot.db.finish_reread(channel.id)
+                await bot.db.stop_reread(channel.id)
             except Exception as exc:
-                print(f"/import: could not clear the re-read: {exc}")
+                print(f"/import: could not mark the re-read as stopped: {exc}")
+            if ctx:
+                await try_message(
+                    ctx.followup.send(T(i18n.of(bot, ctx), "reread_stopped"), ephemeral=True),
+                    "send import stopped notice",
+                )
         elif bot.import_state_ok:
             try:
                 await bot.db.remove_pending_import(channel.id)
@@ -148,6 +176,21 @@ async def import_period(
     await run_import(bot, channel, ctx=ctx, after_id=after_id, until_id=until_id, label=period.label)
 
 
+async def continue_period(
+    bot: "MarkovBot",
+    channel: discord.TextChannel,
+    ctx: discord.ApplicationContext,
+) -> None:
+    """Go on with the channel's unfinished re-read from where it stopped."""
+    lang = i18n.of(bot, ctx)
+    saved = await bot.db.get_reread(channel.id)
+    if saved is None:
+        await try_message(ctx.followup.send(T(lang, "nothing_to_continue"), ephemeral=True), "send import notice")
+        return
+    after_id, until_id, label = saved
+    await run_import(bot, channel, ctx=ctx, after_id=after_id, until_id=until_id, label=label, continued=True)
+
+
 async def _run_import(
     bot: "MarkovBot",
     channel: discord.TextChannel,
@@ -157,10 +200,11 @@ async def _run_import(
     quiet: bool = False,
     until_id: int | None = None,
     label: str = "",
+    continued: bool = False,
 ) -> None:
     reread = until_id is not None
     if reread:
-        await bot.db.save_reread(channel.id, after_id, until_id)
+        await bot.db.save_reread(channel.id, after_id, until_id, label)
     if after_id is not None:
         latest_message_id, count = after_id, 0
     else:
@@ -173,7 +217,14 @@ async def _run_import(
 
     lang = i18n.language(bot, channel.guild)
     notice = embeds.info(lang=lang)
-    if reread:
+    if continued:
+        notice.description = T(
+            lang,
+            "continuing_period",
+            label=label or T(lang, "the_period"),
+            time=discord.utils.format_dt(discord.utils.snowflake_time(after_id), "D"),
+        )
+    elif reread:
         notice.description = T(lang, "rereading", label=label)
     elif latest_message_id is not None:
         notice.description = T(lang, "continuing", id=latest_message_id)
@@ -191,21 +242,35 @@ async def _run_import(
             ctx.followup.send(embed=notice), "send import notice"
         )
 
-    batch: list[tuple] = []
+    batch: list[messages.MessageRow] = []
+    people: dict[int, object] = {}  # this batch's authors and mentions
+    authors: set[int] = set()  # whose profiles this import read
+    swept = latest_message_id  # the channel is compared up to here
+    present: list[int] = []  # everything Discord returned since
+    began: datetime | None = None
+    if not quiet and (reread or bot.import_state_ok):
+        began = await bot.db.import_started(channel.id, reread)
     reacted: list[reactions.ReactionEvent] = []
 
     async def flush() -> None:
-        nonlocal batch, reacted, count, imported
+        nonlocal batch, reacted, count, imported, swept, present, people
         if not batch:
             return
-        await bot.db.insert_messages(batch)
+        imported += await messages.store(bot, batch)
         await bot.db.apply_reactions(reacted)
         reacted = []
-        await bot.mirror.loaded.wait()
-        imported += await bot.mirror.add_messages(batch)
+        await messages.remove_missing(bot, channel.id, swept, batch[-1].message_id, present)
+        swept, present = batch[-1].message_id, []
         count += len(batch)
+        await bot.profiles.save_objects(people.values())
+        people = {}
+        if not quiet:
+            new = [row.user_id for row in batch if row.user_id not in authors and row.message_id not in webhooks]
+            new = list(dict.fromkeys(new))
+            authors.update(new)
+            await fetch_details(bot, channel.guild, new, began)
         if reread:
-            await bot.db.save_reread(channel.id, batch[-1][0], until_id)
+            await bot.db.save_reread(channel.id, batch[-1][0], until_id, label)
         batch = []
         print(f"/import: #{channel.name}: imported messages: {count}")
         if ctx:
@@ -219,18 +284,27 @@ async def _run_import(
     retries = 0
     event_loop = asyncio.get_running_loop()
     next_fetch_at = 0.0
+    # When the last page with messages arrived. An account that may not
+    # read the history gets empty pages rather than an error, so those
+    # prove nothing.
+    page_at: datetime | None = None
+    webhooks: set[int] = set()
 
     while True:
         try:
             fetched = 0
+            page_at = None
             async for message in channel.history(
                 limit=None,
                 after=discord.Object(id=last_seen),
                 oldest_first=True,
             ):
+                if fetched % IMPORT_PAGE_SIZE == 0:
+                    page_at = datetime.now(timezone.utc)
                 if reread and message.id >= until_id:
                     break
-                person = not (message.author.bot or message.author.system)
+                row = messages.row_of(message)
+                person = row.kind == messages.PERSON
                 # Before last_seen moves on, so that a message whose
                 # reactions failed to load is read again.
                 if person and message.reactions:
@@ -246,19 +320,14 @@ async def _run_import(
                     if delay > 0:
                         await asyncio.sleep(delay)
 
-                if not person:
-                    continue
-
-                batch.append(
-                    (
-                        message.id,
-                        message.guild.id,
-                        message.author.id,
-                        message.channel.id,
-                        message.content,
-                        message.created_at.replace(tzinfo=None),
-                    )
-                )
+                batch.append(row)
+                present.append(message.id)
+                for who in getattr(message, "mentions", None) or []:
+                    people[who.id] = who
+                if getattr(message, "webhook_id", None) is None:
+                    people[message.author.id] = message.author
+                else:
+                    webhooks.add(message.id)
 
                 if len(batch) >= IMPORT_BATCH_SIZE:
                     await flush()
@@ -292,6 +361,13 @@ async def _run_import(
             await asyncio.sleep(delay)
 
     await flush()
+    if page_at is not None:
+        # The last page ended with the newest message, so stored ones
+        # after it are gone too, up to when the page was read.
+        end = messages.snowflake_at(page_at - messages.DELETION_MARGIN)
+        await messages.remove_missing(
+            bot, channel.id, swept, end if until_id is None else min(end, until_id - 1), ()
+        )
     generator.invalidate_cache()
 
     # Best-effort: imports must never fail because of semantic issues.

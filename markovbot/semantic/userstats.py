@@ -152,10 +152,7 @@ async def _profile_card(
         channel = guild.get_channel_or_thread(channel_id)
         if channel is not None:
             channel_names[channel_id] = channel.name
-    try:
-        avatar = await member.display_avatar.with_size(256).read()
-    except (discord.HTTPException, discord.NotFound):
-        avatar = None
+    avatar = await people.avatar(bot, member)
 
     try:
         reactions = await bot.db.user_reactions(guild.id, member.id)

@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 import discord
 import numpy as np
 
-from .. import i18n
+from .. import i18n, people
 from ..i18n import Strings
 from ..markov.generator import (
     MAX_ORDER,
@@ -406,7 +406,7 @@ class InsightsCog(discord.Cog):
         if len(rows) == 0:
             return None
         act = _activity(snap, rows, period, self.tz)
-        guild_rows = np.flatnonzero(scope_mask(snap, guild_id, period))
+        guild_rows = np.flatnonzero(scope_mask(snap, guild_id, period, subject=user_id))
         usable = rows[snap.usable[rows] & ~snap.duplicate[rows]]
         result = {"count": len(rows), "act": act}
 
@@ -561,7 +561,7 @@ class InsightsCog(discord.Cog):
             f"{T(lang, 'wrapped_kicker')}  ·  {guild.name}",
             user.display_name if user else guild.name,
             subtitle=period.label,
-            person=await poster.member_person(user) if user else None,
+            person=await poster.member_person(self.bot, user) if user else None,
             blocks=blocks,
             footer=T(lang, "times_in", tz=self.tz),
             lang=lang,
@@ -624,10 +624,7 @@ class InsightsCog(discord.Cog):
             await ephemeral_notice(ctx, T(lang, "no_user_messages", name=user.display_name, label=span.label))
             return
         names = await self._names(ctx.guild, [p.user_id for p in result.partners], lang)
-        try:
-            avatar = await user.display_avatar.with_size(256).read()
-        except discord.HTTPException:
-            avatar = None
+        avatar = await people.avatar(self.bot, user)
         png = await asyncio.to_thread(
             activity_card.render,
             result,
@@ -729,7 +726,9 @@ class InsightsCog(discord.Cog):
     def _trend(self, guild_id: int, topic: str, vector, user_id: int | None, period: Period):
         mirror = self.bot.mirror
         snap = mirror.snapshot()
-        rows = np.flatnonzero(scope_mask(snap, guild_id, period, embedded=True, include_duplicates=False))
+        rows = np.flatnonzero(
+            scope_mask(snap, guild_id, period, embedded=True, include_duplicates=False, subject=user_id)
+        )
         if len(rows) < MIN_TREND_MESSAGES:
             return None
         sims = similarities(snap, rows, vector)
@@ -846,7 +845,7 @@ class InsightsCog(discord.Cog):
             f"{T(lang, 'trends_kicker')}  ·  {ctx.guild.name}",
             who,
             subtitle=span.label,
-            person=await poster.member_person(user) if user else None,
+            person=await poster.member_person(self.bot, user) if user else None,
             blocks=blocks,
             footer=T(lang, "times_in", tz=self.tz),
             lang=lang,
@@ -915,7 +914,7 @@ class InsightsCog(discord.Cog):
             await ephemeral_notice(ctx, T(lang, "both_need", label=span.label))
             return
         guild = ctx.guild
-        a, b = await asyncio.gather(poster.member_person(first), poster.member_person(second))
+        a, b = await asyncio.gather(poster.member_person(self.bot, first), poster.member_person(self.bot, second))
         columns = []
         for person, stats in ((a, result["a"]), (b, result["b"])):
             hour = int(np.argmax(stats["hours"]))
@@ -1167,7 +1166,7 @@ class InsightsCog(discord.Cog):
             f"{T(lang, 'otd_kicker')}  ·  {ctx.guild.name}",
             label,
             subtitle=user.display_name if user else "",
-            person=await poster.member_person(user) if user else None,
+            person=await poster.member_person(self.bot, user) if user else None,
             blocks=blocks,
             footer=T(lang, "times_in", tz=self.tz),
             lang=lang,

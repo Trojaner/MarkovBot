@@ -5,6 +5,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from markovbot import api
+from markovbot.profiles import Profiles
 from markovbot.reactions import ReactionEvent
 
 KEY = "k" * 32
@@ -14,6 +15,17 @@ class FakeDb:
     def __init__(self):
         self.rows = []
         self.reactions = []
+        self.deleted = []
+        self.profiles = []
+
+    async def mark_deleted(self, ids, inferred=False):
+        self.deleted.append((ids, inferred))
+
+    async def save_profiles(self, users, members):
+        self.profiles.append((users, members))
+
+    async def avatar(self, user_id, guild_id, key):
+        return True, b"RIFF....WEBP"
 
     async def apply_reactions(self, events):
         self.reactions.extend(events)
@@ -40,12 +52,25 @@ class FakeMirror:
     def __init__(self):
         self.loaded = asyncio.Event()
         self.loaded.set()
+        self.messages_ready = self.loaded
         self.ids = set()
 
     async def add_messages(self, rows):
         fresh = {row[0] for row in rows} - self.ids
         self.ids |= fresh
         return len(fresh)
+
+
+    def deleted_among(self, ids):
+        return []
+
+    def missing(self, channel_id, after, until, present):
+        return sorted(i for i in self.ids if after < i <= until and i not in present)
+
+    async def mark_deleted(self, ids):
+        known = self.ids & set(ids)
+        self.ids -= known
+        return len(known)
 
 
 class FakeConfig:
@@ -57,6 +82,7 @@ class FakeBot:
     def __init__(self):
         self.db = FakeDb()
         self.mirror = FakeMirror()
+        self.profiles = Profiles(self.db)
         self.config = FakeConfig()
 
 
@@ -95,10 +121,10 @@ def test_ingest_stores_rows_once_and_reports_channel_state():
     async def test(client, bot):
         body = {"messages": [message(1), message(2)]}
         response = await client.post("/api/messages", json=body, headers=AUTH)
-        assert await response.json() == {"received": 2, "inserted": 2}
+        assert await response.json() == {"received": 2, "inserted": 2, "deleted": 0}
         response = await client.post("/api/messages", json=body, headers=AUTH)
-        assert await response.json() == {"received": 2, "inserted": 0}
-        assert bot.db.rows[0] == (1, 10, 30, 20, "hello 1", datetime(2024, 5, 1, 12, 0))
+        assert await response.json() == {"received": 2, "inserted": 0, "deleted": 0}
+        assert bot.db.rows[0][:6] == (1, 10, 30, 20, "hello 1", datetime(2024, 5, 1, 12, 0))
         state = await (await client.get("/api/channels/20", headers=AUTH)).json()
         assert state == {"channel_id": "20", "count": 4, "latest_message_id": "2"}
     run(test)
@@ -110,7 +136,7 @@ def test_authors_lists_top_authors_with_the_channel_count():
         await client.post("/api/messages", json=body, headers=AUTH)
         response = await client.get("/api/channels/20/authors?limit=1", headers=AUTH)
         assert await response.json() == {
-            "channel_id": "20", "count": 3, "authors": [{"user_id": "31", "count": 2}],
+            "channel_id": "20", "count": 3, "authors": [{"user_id": "31", "count": 2, "name": None, "avatar": None}],
         }
         for limit in ("0", "26", "x"):
             response = await client.get(f"/api/channels/20/authors?limit={limit}", headers=AUTH)
@@ -126,12 +152,52 @@ def test_authors_lists_top_authors_with_the_channel_count():
     {"messages": [message(1, content="a" * 5001)]},
     {"messages": [message(1, timestamp="yesterday")]},
     {"messages": [message(i) for i in range(1, 502)]},
+    {"messages": [message(1, raw="text")]},
+    {"messages": [message(1, raw={"type": "0"})]},
+    {"messages": [message(5)], "span": {"channel_id": "20", "after": "5", "until": "9"}},
 ])
 def test_invalid_bodies_are_rejected(bad):
     async def test(client, bot):
         response = await client.post("/api/messages", json=bad, headers=AUTH)
         assert response.status == 400
         assert bot.db.rows == []
+    run(test)
+
+
+def test_a_span_marks_stored_messages_it_lacks_as_deleted():
+    async def test(client, bot):
+        await client.post("/api/messages", json={"messages": [message(i) for i in (1, 2, 3, 9)]}, headers=AUTH)
+        body = {"messages": [message(3)], "span": {"channel_id": "20", "after": "1", "until": "5"}}
+        assert (await (await client.post("/api/messages", json=body, headers=AUTH)).json())["deleted"] == 1
+        assert bot.db.deleted == [([2], True)]
+    run(test)
+
+
+def test_deletions_seen_live_are_marked():
+    async def test(client, bot):
+        await client.post("/api/messages", json={"messages": [message(1)]}, headers=AUTH)
+        response = await client.post("/api/deletions", json={"message_ids": ["1", "7"]}, headers=AUTH)
+        assert await response.json() == {"received": 2, "deleted": 1}
+        assert bot.db.deleted == [([1, 7], False)]
+        assert (await client.post("/api/deletions", json={"message_ids": ["x"]}, headers=AUTH)).status == 400
+        assert (await client.post("/api/deletions", json={"message_ids": ["1"]})).status == 401
+    run(test)
+
+
+def test_profiles_come_with_messages_and_on_their_own():
+    async def test(client, bot):
+        raw = {"type": 0, "author": {"id": "30", "username": "ayse", "avatar": "abc"}, "member": {"nick": "Ayşe"}}
+        await client.post("/api/messages", json={"messages": [message(1, raw=raw)]}, headers=AUTH)
+        assert bot.profiles.get(10, 30)["nick"] == "Ayşe"
+        body = {"users": [{"id": "30", "username": "ayse", "bio": "hi"}],
+                "members": [{"guild_id": "10", "user_id": "30", "nick": None}]}
+        assert (await client.post("/api/profiles", json=body, headers=AUTH)).status == 200
+        assert bot.profiles.get(10, 30)["nick"] is None
+        assert bot.profiles.user(30)["bio"] == "hi" and bot.profiles.user(30)["avatar"] == "abc"
+        authors = await (await client.get("/api/channels/20/authors", headers=AUTH)).json()
+        assert authors["authors"][0]["name"] == "ayse"
+        assert authors["authors"][0]["avatar"].startswith("data:image/webp;base64,")
+        assert (await client.post("/api/profiles", json=body)).status == 401
     run(test)
 
 

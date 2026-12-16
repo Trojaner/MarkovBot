@@ -60,7 +60,7 @@ def snapshot(users, times) -> Snapshot:
     n = len(users)
     return Snapshot(
         n, np.arange(n), np.ones(n, np.int64), np.asarray(users, np.int64), np.full(n, 5, np.int64),
-        np.asarray(times, np.int64), np.zeros(n), np.zeros(n, bool), np.ones(n, bool), np.zeros(n, bool), None,
+        np.asarray(times, np.int64), np.zeros(n), np.zeros(n, bool), np.ones(n, bool), np.zeros(n, bool), np.zeros(n, np.int8), None,
     )
 
 

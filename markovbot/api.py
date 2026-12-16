@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
 
-from . import api_commands, api_context, i18n
+from . import api_commands, api_context, i18n, messages, profiles
 from .insights.periods import parse_period
 from .markov import generator
 from .reactions import ReactionEvent
@@ -42,6 +42,8 @@ MAX_EMOJI_LENGTH = 64
 MAX_PERIOD_LENGTH = 100
 MAX_BODY_BYTES = 8 * 1024 * 1024
 MAX_AUTHORS = 25
+MAX_DELETIONS_PER_REQUEST = 1000
+MAX_PROFILES_PER_REQUEST = 1000
 MIN_KEY_LENGTH = 24
 
 BOT_KEY = web.AppKey("bot", Any)
@@ -105,33 +107,81 @@ def _timestamp(value: Any) -> datetime:
     return parsed
 
 
-def parse_messages(payload: Any) -> list[tuple[int, int, int, int, str, datetime]]:
-    """Validates an ingest body into importer rows:
-    (message_id, guild_id, user_id, channel_id, content, time)."""
+def parse_messages(payload: Any) -> list[messages.MessageRow]:
+    """Validates an ingest body into importer rows. ``raw`` is the message
+    as Discord sent it, which its kind and metadata come from; without it
+    the message counts as a person's."""
     if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list):
         raise BadRequest("body must be an object with a messages list")
-    messages = payload["messages"]
-    if len(messages) > MAX_MESSAGES_PER_REQUEST:
+    items = payload["messages"]
+    if len(items) > MAX_MESSAGES_PER_REQUEST:
         raise BadRequest(f"at most {MAX_MESSAGES_PER_REQUEST} messages per request")
     rows = []
-    for index, message in enumerate(messages):
+    for index, message in enumerate(items):
         if not isinstance(message, dict):
             raise BadRequest(f"messages[{index}] must be an object")
         content = message.get("content")
         if not isinstance(content, str) or len(content) > MAX_CONTENT_LENGTH:
             raise BadRequest(f"messages[{index}].content must be a string of at most {MAX_CONTENT_LENGTH} characters")
+        raw = message.get("raw")
+        if raw is not None and (not isinstance(raw, dict) or not _is_type(raw.get("type", 0))):
+            raise BadRequest(f"messages[{index}].raw must be a message object")
         try:
-            rows.append((
+            rows.append(messages.MessageRow(
                 _snowflake(message.get("id"), "id"),
                 _snowflake(message.get("guild_id"), "guild_id"),
                 _snowflake(message.get("author_id"), "author_id"),
                 _snowflake(message.get("channel_id"), "channel_id"),
-                content,
+                content.replace("\0", ""),
                 _timestamp(message.get("timestamp")),
+                *((raw.get("type", 0), messages.kind_of(raw), messages.metadata_of(raw)) if raw else ()),
             ))
         except BadRequest as error:
             raise BadRequest(f"messages[{index}]: {error}") from None
     return rows
+
+
+def _is_type(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 2**15
+
+
+def parse_span(payload: dict, rows: list[messages.MessageRow]) -> tuple[int, int, int] | None:
+    """(channel, after, until) when the body says its messages are all the
+    channel has in (after, until]."""
+    span = payload.get("span")
+    if span is None:
+        return None
+    if not isinstance(span, dict):
+        raise BadRequest("span must be an object")
+    channel_id, after, until = (
+        _snowflake(span.get(name), f"span.{name}") for name in ("channel_id", "after", "until")
+    )
+    if any(row.channel_id != channel_id or not after < row.message_id <= until for row in rows):
+        raise BadRequest("every message must lie in the span")
+    return channel_id, after, until
+
+
+def parse_deletions(payload: Any) -> list[int]:
+    ids = payload.get("message_ids") if isinstance(payload, dict) else None
+    if not isinstance(ids, list) or len(ids) > MAX_DELETIONS_PER_REQUEST:
+        raise BadRequest(f"message_ids must be a list of at most {MAX_DELETIONS_PER_REQUEST}")
+    return [_snowflake(value, "message_ids") for value in ids]
+
+
+def parse_profiles(payload: Any) -> tuple[list[dict], list[dict]]:
+    """User objects, and member objects with ``guild_id`` and ``user_id``,
+    in Discord's field names. Entries may hold only some fields."""
+    if not isinstance(payload, dict):
+        raise BadRequest("body must be an object")
+    lists = [payload.get(key) or [] for key in ("users", "members")]
+    if any(not isinstance(items, list) or len(items) > MAX_PROFILES_PER_REQUEST for items in lists):
+        raise BadRequest(f"users and members must be lists of at most {MAX_PROFILES_PER_REQUEST}")
+    users = [profiles.user_of(item) for item in lists[0]]
+    members = [
+        profiles.member_of(_snowflake(item.get("guild_id"), "guild_id"), item.get("user_id"), item)
+        for item in lists[1] if isinstance(item, dict)
+    ]
+    return [u for u in users if u], [m for m in members if m]
 
 
 def _emoji(value: Any) -> dict:
@@ -233,10 +283,24 @@ async def _authors(request: web.Request) -> web.Response:
         "channel_id": str(channel_id),
         "count": count,
         "authors": [
-            {"user_id": str(user_id), "count": messages}
-            for user_id, messages in authors
+            {"user_id": str(user_id), "count": written, **await _face(bot, user_id)}
+            for user_id, written in authors
         ],
     })
+
+
+async def _face(bot: "MarkovBot", user_id: int) -> dict:
+    """The stored name and avatar of someone, None where unknown."""
+    user = bot.profiles.user(user_id)
+    if user is None:
+        return {"name": None, "avatar": None}
+    image = None
+    if user.get("avatar"):
+        try:
+            image = await profiles.load_avatar(bot, user_id, 0, user["avatar"])
+        except Exception as exc:
+            print(f"api: no avatar for {user_id}: {exc!r}")
+    return {"name": user.get("global_name") or user.get("username"), "avatar": profiles.data_url(image)}
 
 
 async def _ingest(request: web.Request) -> web.Response:
@@ -244,17 +308,26 @@ async def _ingest(request: web.Request) -> web.Response:
     try:
         payload = await request.json()
         rows = parse_messages(payload)
+        span = parse_span(payload, rows)
     except BadRequest as error:
         return web.json_response({"error": str(error)}, status=400)
     except ValueError:
         return web.json_response({"error": "body must be JSON"}, status=400)
 
-    inserted = 0
-    if rows:
-        await bot.db.insert_messages(rows)
-        await bot.mirror.loaded.wait()
-        inserted = await bot.mirror.add_messages(rows)
+    inserted = await messages.store(bot, rows)
+    removed = 0
+    # While the mirror is first filled it cannot tell what is missing.
+    if span is not None and bot.mirror.messages_ready.is_set():
+        removed = await messages.remove_missing(bot, *span, [row.message_id for row in rows])
+    if rows or removed:
         generator.invalidate_cache()
+    users, members = [], []
+    for row, item in zip(rows, payload["messages"]):
+        if item.get("raw"):
+            found = profiles.from_message(row.guild_id, item["raw"])
+            users += found[0]
+            members += found[1]
+    await bot.profiles.try_save(users, members)
 
     # The client sends complete=true after its last page; embed then, once,
     # instead of after every page.
@@ -265,7 +338,36 @@ async def _ingest(request: web.Request) -> web.Response:
         except Exception as exc:
             print(f"api: could not start embedding backfill: {exc}")
 
-    return web.json_response({"received": len(rows), "inserted": inserted})
+    return web.json_response({"received": len(rows), "inserted": inserted, "deleted": removed})
+
+
+async def _deletions(request: web.Request) -> web.Response:
+    bot: MarkovBot = request.app[BOT_KEY]
+    try:
+        ids = parse_deletions(await request.json())
+    except BadRequest as error:
+        return web.json_response({"error": str(error)}, status=400)
+    except ValueError:
+        return web.json_response({"error": "body must be JSON"}, status=400)
+    await bot.mirror.loaded.wait()
+    deleted = 0
+    if ids:
+        await bot.db.mark_deleted(ids)
+        deleted = await bot.mirror.mark_deleted(ids)
+        generator.invalidate_cache()
+    return web.json_response({"received": len(ids), "deleted": deleted})
+
+
+async def _profiles(request: web.Request) -> web.Response:
+    bot: MarkovBot = request.app[BOT_KEY]
+    try:
+        users, members = parse_profiles(await request.json())
+    except BadRequest as error:
+        return web.json_response({"error": str(error)}, status=400)
+    except ValueError:
+        return web.json_response({"error": "body must be JSON"}, status=400)
+    await bot.profiles.save(users, members)
+    return web.json_response({"users": len(users), "members": len(members)})
 
 
 async def _reactions(request: web.Request) -> web.Response:
@@ -412,6 +514,8 @@ def create_app(bot: "MarkovBot", key: str) -> web.Application:
     app.router.add_get("/api/channels/{channel_id}", _channel)
     app.router.add_get("/api/channels/{channel_id}/authors", _authors)
     app.router.add_post("/api/messages", _ingest)
+    app.router.add_post("/api/deletions", _deletions)
+    app.router.add_post("/api/profiles", _profiles)
     app.router.add_post("/api/reactions", _reactions)
     app.router.add_post("/api/period", _period)
     app.router.add_get("/api/commands", _commands)

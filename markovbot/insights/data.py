@@ -29,8 +29,13 @@ def scope_mask(
     usable: bool = False,
     embedded: bool = False,
     include_duplicates: bool = True,
+    subject: int | None = None,
+    bots: bool = False,
 ) -> np.ndarray:
-    mask = (snap.guild_id == guild_id) & ~snap.deleted
+    """``subject``: whom a command is about when it needs everyone's
+    messages; a bot's are left out unless it is the subject or
+    ``user_id``, or all ``bots`` are wanted."""
+    mask = (snap.guild_id == guild_id) & snap.visible(user_id, subject, bots=bots)
     if user_id is not None:
         mask &= snap.user_id == user_id
     if period.start is not None:

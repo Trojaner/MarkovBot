@@ -187,6 +187,20 @@ def test_import_stores_who_reacted_and_rereads_a_message_that_failed(monkeypatch
     asyncio.run(run())
 
 
+def test_a_normal_import_asks_only_for_reactions_it_does_not_have(no_waits):
+    async def run():
+        bot = make_bot()
+        # Live ingestion stored 101's reaction before the import got there.
+        bot.db.known = [ReactionCount(101, "👍", 1)]
+        await importer.run_import(bot, make_channel([(101, 0), (102, 0)], []), after_id=100)
+        assert [row[0] for row in bot.db.messages] == [101, 102]
+        assert bot.db.events == [
+            ReactionEvent(102, 10, 20, None, "👍", "👍", removed=True),
+            ReactionEvent(102, 10, 20, 31, "👍", "👍"),
+        ]
+    asyncio.run(run())
+
+
 def test_plain_and_custom_emojis_are_keyed_apart():
     assert reactions.emoji_fields(HEART) == reactions.emoji_fields("❤️") == {"emoji": "❤️", "name": "❤️"}
     assert reactions.emoji_fields(PEPE) == {"emoji": "42", "name": "pepe", "animated": True}

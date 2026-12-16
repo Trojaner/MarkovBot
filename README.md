@@ -131,7 +131,7 @@ After that, new messages in imported channels are stored as they are posted (`LI
 
 Custom emojis and stickers are stored with their images, in `custom_emojis` and `stickers`, whenever someone writes, reacts with or sends one: in live messages, during an import and through the ingestion API. A client can also send the full lists of its servers (`POST /api/expressions`); `guild_id` then holds the server each one belongs to. Each image is downloaded once. Emojis are WebP, stickers PNG, GIF or Lottie JSON (`stickers.format`, Discord's numbering). `image` stays null for one that Discord no longer has.
 
-Reading a channel again with `period` does not ask who reacted where the stored people already add up to Discord's count.
+An import does not ask who reacted where the stored people already add up to Discord's count, for example because live ingestion or another client stored them.
 
 ### Ingestion API
 

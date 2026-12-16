@@ -310,9 +310,7 @@ async def _run_import(
                 # Before last_seen moves on, so that a message whose
                 # reactions failed to load is read again.
                 if person and message.reactions:
-                    known = set()
-                    if reread:
-                        known = await bot.db.known_reactions(reactions.counts_of(message))
+                    known = await bot.db.known_reactions(reactions.counts_of(message))
                     found = await reactions.fetch(message, {emoji for _, emoji, _ in known})
                     reacted += found[0]
                     counted += found[1]

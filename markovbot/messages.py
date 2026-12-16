@@ -225,6 +225,7 @@ async def store(bot: "MarkovBot", rows: Sequence[MessageRow]) -> int:
     if not rows:
         return 0
     await bot.db.insert_messages(rows)
+    await bot.expressions.from_messages(rows)
     await bot.mirror.loaded.wait()
     inserted = await bot.mirror.add_messages(rows)
     hidden = bot.mirror.deleted_among(row[0] for row in rows)

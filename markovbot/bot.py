@@ -11,6 +11,7 @@ from .live import LiveCog
 from .markov.commands import MarkovCog
 from .config import Config
 from .db import Database
+from .expressions import Expressions, run_images
 from .mirror import Mirror
 from .profiles import Profiles, run_avatars
 from .semantic import backfill as semantic_backfill
@@ -56,6 +57,7 @@ class MarkovBot(discord.Bot):
         self.db = Database(config.connection_string)
         self.mirror = Mirror(config, self.db)
         self.profiles = Profiles(self.db)
+        self.expressions = Expressions(self.db)
         self.semantic = SemanticStore(self.db, config, self.mirror)
         self._storage_started = False
         self._stale_commands_cleaned = False
@@ -86,6 +88,11 @@ class MarkovBot(discord.Bot):
         except Exception as exc:  # names are then looked up on Discord
             print(f"Could not load profiles: {exc!r}")
         asyncio.create_task(run_avatars(self))
+        try:
+            await self.expressions.load()
+        except Exception as exc:  # known ones are then written again
+            print(f"Could not load emojis and stickers: {exc!r}")
+        asyncio.create_task(run_images(self))
         self.mirror.semantic = self.semantic.available
         await self.mirror.start()
         # Synchronously after loading, before buffered live messages can

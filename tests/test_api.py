@@ -5,6 +5,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from markovbot import api
+from markovbot.expressions import Emoji, Expressions, Sticker
 from markovbot.profiles import Profiles
 from markovbot.reactions import ReactionEvent
 
@@ -14,7 +15,8 @@ KEY = "k" * 32
 class FakeDb:
     def __init__(self):
         self.rows = []
-        self.reactions = []
+        self.reactions, self.counts = [], []
+        self.emojis, self.stickers = [], []
         self.deleted = []
         self.profiles = []
 
@@ -27,8 +29,16 @@ class FakeDb:
     async def avatar(self, user_id, guild_id, key):
         return True, b"RIFF....WEBP"
 
-    async def apply_reactions(self, events):
+    async def apply_reactions(self, events, counts=()):
         self.reactions.extend(events)
+        self.counts.extend(counts)
+
+    async def known_reactions(self, counts):
+        return {c for c in counts if c in self.counts}
+
+    async def save_expressions(self, emojis, stickers):
+        self.emojis += emojis
+        self.stickers += stickers
 
     async def insert_messages(self, rows):
         self.rows.extend(rows)
@@ -83,6 +93,7 @@ class FakeBot:
         self.db = FakeDb()
         self.mirror = FakeMirror()
         self.profiles = Profiles(self.db)
+        self.expressions = Expressions(self.db)
         self.config = FakeConfig()
 
 
@@ -204,6 +215,36 @@ def test_profiles_come_with_messages_and_on_their_own():
 def reaction(**extra):
     return {"type": "add", "message_id": "1", "guild_id": "10", "channel_id": "20", "user_id": "30",
             "emoji": {"id": None, "name": "❤️"}, **extra}
+
+
+def test_known_reactions_are_told_apart_by_discords_count():
+    async def test(client, bot):
+        body = {"reactions": [reaction()], "counts": [{"message_id": "1", "emoji": reaction()["emoji"], "count": 3}]}
+        assert (await client.post("/api/reactions", json=body, headers=AUTH)).status == 200
+        ask = {"counts": [*body["counts"], {**body["counts"][0], "count": 4}]}
+        assert (await client.post("/api/reactions/known", json=ask)).status == 401
+        response = await client.post("/api/reactions/known", json=ask, headers=AUTH)
+        assert await response.json() == {"known": [True, False]}
+        for count in (0, True, "3", None):
+            bad = {"counts": [{**body["counts"][0], "count": count}]}
+            assert (await client.post("/api/reactions/known", json=bad, headers=AUTH)).status == 400
+    run(test)
+
+
+def test_emojis_and_stickers_are_kept_from_messages_and_reactions():
+    async def test(client, bot):
+        raw = {"type": 0, "author": {"id": "30", "username": "ayse"},
+               "sticker_items": [{"id": "7001", "name": "wave", "format_type": 3}],
+               "reactions": [{"emoji": {"id": "43", "name": "kek"}, "count": 1}]}
+        sent = message(1, content="hi <a:pepe:420000000000000000> <:pepe:420000000000000000>", raw=raw)
+        for _ in range(2):  # the second time they are known
+            await client.post("/api/messages", json={"messages": [sent]}, headers=AUTH)
+        custom = {"id": "44", "name": "cat", "animated": True}
+        body = {"reactions": [reaction(emoji=custom), reaction(), reaction(type="remove", emoji={"id": "45", "name": "x"})]}
+        await client.post("/api/reactions", json=body, headers=AUTH)
+        assert sorted(bot.db.emojis) == [Emoji(43, "kek", False), Emoji(44, "cat", True), Emoji(420000000000000000, "pepe", False)]
+        assert bot.db.stickers == [Sticker(7001, "wave", 3)]
+    run(test)
 
 
 def test_reactions_are_passed_on_in_order():

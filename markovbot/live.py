@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 import discord
 import numpy as np
 
-from . import _native, embeds, i18n, importer, messages
+from . import _native, embeds, i18n, importer, messages, reactions
 from .i18n import Strings
 from .mirror import PERSON, STATE_EMBEDDED
 from .profiles import from_message
@@ -147,7 +147,7 @@ class LiveCog(discord.Cog):
         if not events:
             return
         try:
-            await self.bot.db.apply_reactions(events)
+            await reactions.store(self.bot, events)
         except Exception as exc:
             print(f"Live ingest: reactions not written ({exc!r}); retrying later")
             asyncio.get_running_loop().call_later(FLUSH_INTERVAL, self._schedule)
@@ -231,6 +231,7 @@ class LiveCog(discord.Cog):
         try:
             await self.bot.db.update_content(payload.message_id, content)
             await self.bot.mirror.update_content(payload.message_id, content)
+            await self.bot.expressions.from_text(content)
         except Exception as exc:
             print(f"Live ingest: edit of {payload.message_id} failed: {exc!r}")
             return

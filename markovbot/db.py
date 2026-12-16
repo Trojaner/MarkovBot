@@ -5,9 +5,10 @@ from typing import TYPE_CHECKING, Sequence
 
 import asyncpg
 
-from .reactions import ReactionEvent
+from .reactions import ReactionCount, ReactionEvent
 
 if TYPE_CHECKING:
+    from .expressions import Emoji, Sticker
     from .messages import MessageRow
 
 # Additive, idempotent schema changes, applied at startup. Nothing here
@@ -75,6 +76,15 @@ MIGRATIONS = (
     " PRIMARY KEY (message_id, user_id, emoji))",
     "CREATE INDEX IF NOT EXISTS reactions_guild_user_index"
     " ON reactions (guild_id, user_id)",
+    # Reactions Discord counts that no row stands for: bots' ones, and a
+    # person's second one with the same emoji (normal and super). With them
+    # the stored people add up to Discord's count, so reading a channel
+    # again need not ask who they are.
+    "CREATE TABLE IF NOT EXISTS reaction_extras ("
+    " message_id numeric NOT NULL,"
+    " emoji text NOT NULL,"
+    " count integer NOT NULL,"
+    " PRIMARY KEY (message_id, emoji))",
     # Channels with a period being read again: how far it got, and the
     # message it stops before. ``stopped`` ones failed and wait for
     # /import with ``continue``; the others resume on their own.
@@ -132,6 +142,22 @@ MIGRATIONS = (
     " image bytea NULL,"
     " stored timestamp NOT NULL DEFAULT now(),"
     " PRIMARY KEY (user_id, guild_id, hash))",
+    # Custom emojis and stickers people used (expressions.py). ``stored`` is
+    # when the image was downloaded; one that is stored without an image
+    # was gone from Discord by then.
+    "CREATE TABLE IF NOT EXISTS custom_emojis ("
+    " emoji_id numeric NOT NULL PRIMARY KEY,"
+    " name text NOT NULL,"
+    " animated boolean NOT NULL DEFAULT false,"
+    " image bytea NULL,"
+    " stored timestamp NULL)",
+    # ``format`` is Discord's: 1 PNG, 2 animated PNG, 3 Lottie (JSON), 4 GIF.
+    "CREATE TABLE IF NOT EXISTS stickers ("
+    " sticker_id numeric NOT NULL PRIMARY KEY,"
+    " name text NOT NULL,"
+    " format smallint NOT NULL,"
+    " image bytea NULL,"
+    " stored timestamp NULL)",
 )
 
 SEMANTIC_MIGRATIONS = (
@@ -341,13 +367,76 @@ class Database:
         )
         return [tuple(row) for row in rows]
 
-    async def apply_reactions(self, events: Sequence[ReactionEvent]) -> None:
-        """Add and remove reactions in the order they happened."""
+    # --------------------------------------------------------- expressions
+
+    async def load_expressions(self) -> tuple[list[int], list[int]]:
+        """The ids of every stored custom emoji and sticker."""
+        pool = await self.pool()
+        emojis = await pool.fetch("SELECT emoji_id::int8 FROM custom_emojis")
+        stickers = await pool.fetch("SELECT sticker_id::int8 FROM stickers")
+        return [row[0] for row in emojis], [row[0] for row in stickers]
+
+    async def save_expressions(self, emojis: "list[Emoji]", stickers: "list[Sticker]") -> None:
+        pool = await self.pool()
+        if emojis:
+            await pool.executemany(
+                "INSERT INTO custom_emojis (emoji_id, name, animated) VALUES ($1, $2, $3)"
+                " ON CONFLICT DO NOTHING",
+                emojis,
+            )
+        if stickers:
+            await pool.executemany(
+                "INSERT INTO stickers (sticker_id, name, format) VALUES ($1, $2, $3)"
+                " ON CONFLICT DO NOTHING",
+                stickers,
+            )
+
+    async def expressions_to_store(self, limit: int) -> tuple[list[tuple], list[tuple]]:
+        """Emojis (id, name, animated) and stickers (id, name, format)
+        whose image was not downloaded yet, ``limit`` together."""
+        pool = await self.pool()
+        emojis = await pool.fetch(
+            "SELECT emoji_id::int8, name, animated FROM custom_emojis WHERE stored IS NULL LIMIT $1", limit
+        )
+        stickers = await pool.fetch(
+            "SELECT sticker_id::int8, name, format FROM stickers WHERE stored IS NULL LIMIT $1", limit - len(emojis)
+        )
+        return [tuple(row) for row in emojis], [tuple(row) for row in stickers]
+
+    async def save_expression_image(self, table: str, item_id: int, image: bytes | None) -> None:
+        key = {"custom_emojis": "emoji_id", "stickers": "sticker_id"}[table]
+        pool = await self.pool()
+        await pool.execute(f"UPDATE {table} SET image = $2, stored = now() WHERE {key} = $1", item_id, image)
+
+    # ----------------------------------------------------------- reactions
+
+    async def known_reactions(self, counts: Sequence[ReactionCount]) -> set[ReactionCount]:
+        """Those whose stored people already add up to Discord's count."""
+        if not counts:
+            return set()
+        pool = await self.pool()
+        rows = await pool.fetch(
+            "SELECT c.at FROM unnest($1::numeric[], $2::text[], $3::int[])"
+            " WITH ORDINALITY AS c (message_id, emoji, count, at)"
+            " WHERE c.count = (SELECT count(*) FROM reactions r"
+            " WHERE r.message_id = c.message_id AND r.emoji = c.emoji)"
+            " + coalesce((SELECT x.count FROM reaction_extras x"
+            " WHERE x.message_id = c.message_id AND x.emoji = c.emoji), 0)",
+            *map(list, zip(*counts)),
+        )
+        return {counts[row["at"] - 1] for row in rows}
+
+    async def apply_reactions(
+        self, events: Sequence[ReactionEvent], counts: Sequence[ReactionCount] = ()
+    ) -> None:
+        """Add and remove reactions in the order they happened. ``counts``
+        are Discord's for emojis whose people are now all stored."""
         if not events:
             return
         pool = await self.pool()
         async with pool.acquire() as conn, conn.transaction():
-            for removed, group in groupby(events, key=lambda event: event.removed):
+            for removed, run in groupby(events, key=lambda event: event.removed):
+                group = list(run)
                 if removed:
                     await conn.executemany(
                         "DELETE FROM reactions WHERE message_id = $1"
@@ -355,6 +444,13 @@ class Database:
                         " AND ($3::text IS NULL OR emoji = $3)",
                         [(e.message_id, e.user_id, e.emoji) for e in group],
                     )
+                    everyone = [(e.message_id, e.emoji) for e in group if e.user_id is None]
+                    if everyone:
+                        await conn.executemany(
+                            "DELETE FROM reaction_extras WHERE message_id = $1"
+                            " AND ($2::text IS NULL OR emoji = $2)",
+                            everyone,
+                        )
                 else:
                     await conn.executemany(
                         "INSERT INTO reactions (message_id, user_id, emoji,"
@@ -367,6 +463,17 @@ class Database:
                             for e in group
                         ],
                     )
+            if counts:
+                await conn.execute(
+                    "INSERT INTO reaction_extras (message_id, emoji, count)"
+                    " SELECT c.message_id, c.emoji, c.count - n.people"
+                    " FROM unnest($1::numeric[], $2::text[], $3::int[]) AS c (message_id, emoji, count),"
+                    " LATERAL (SELECT count(*)::int AS people FROM reactions r"
+                    " WHERE r.message_id = c.message_id AND r.emoji = c.emoji) n"
+                    " WHERE c.count > n.people"
+                    " ON CONFLICT (message_id, emoji) DO UPDATE SET count = excluded.count",
+                    *map(list, zip(*{(c.message_id, c.emoji): c for c in counts}.values())),
+                )
 
     async def user_reactions(
         self, guild_id: int, user_id: int

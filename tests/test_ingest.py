@@ -6,10 +6,12 @@ import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace as NS
 
+import discord
 import numpy as np
 import pytest
 
-from markovbot import importer, messages, people, profiles
+from markovbot import expressions, importer, messages, people, profiles
+from markovbot.expressions import Emoji, Expressions, Sticker
 from markovbot.insights.data import scope_mask
 from markovbot.insights.periods import parse_period
 from markovbot.messages import MessageRow
@@ -67,6 +69,7 @@ class FakeDb:
 
     def __init__(self):
         self.rows, self.inferred, self.saved, self.pending = {}, set(), [], set()
+        self.expressions = []
 
     async def insert_messages(self, rows):
         self.rows.update((row.message_id, row) for row in rows)
@@ -88,8 +91,11 @@ class FakeDb:
     async def message_count(self, channel_id, user_id=None):
         return len(self.rows)
 
-    async def apply_reactions(self, events):
+    async def apply_reactions(self, events, counts=()):
         pass
+
+    async def save_expressions(self, emojis, stickers):
+        self.expressions += [*emojis, *stickers]
 
     async def add_pending_import(self, channel_id, user_id):
         self.pending.add(channel_id)
@@ -107,7 +113,7 @@ def bot(tmp_path):
     mirror = Mirror(make_config(tmp_path), db=None)
     asyncio.run(mirror.start())
     yield NS(
-        db=db, mirror=mirror, profiles=Profiles(db), languages={}, active_imports=set(), import_state_ok=True,
+        db=db, mirror=mirror, profiles=Profiles(db), expressions=Expressions(db), languages={}, active_imports=set(), import_state_ok=True,
         config=NS(semantic_auto_embed=False),
     )
     mirror.close()
@@ -299,6 +305,73 @@ def test_an_avatar_is_downloaded_once_and_then_read_from_storage(monkeypatch):
 
     asyncio.run(run())
     assert downloads == ["https://cdn.discordapp.com/avatars/30/a1.webp?size=256"]
+
+
+def test_emojis_and_stickers_are_found_wherever_a_message_has_them():
+    big = 420000000000000000
+    raw = {
+        "author": {"id": "1"},
+        "embeds": [{"description": f"<:in_embed:{big}>", "url": f"https://example.com/<{big}>"}],
+        "components": [{"components": [{"type": 2, "emoji": {"id": "2", "name": "button"}}]}],
+        "poll": {"answers": [{"poll_media": {"text": "x", "emoji": {"id": "3", "name": "poll", "animated": True}}}]},
+        "reactions": [{"emoji": {"id": None, "name": "👍"}, "count": 1}],
+        "sticker_items": [{"id": "5", "name": "wave", "format_type": 4}],
+        "message_snapshots": [{"message": {"content": f"<a:fwd:{big + 1}>", "sticker_items": [{"id": "6", "name": "old", "format_type": 1}]}}],
+    }
+    emojis, stickers = expressions.in_metadata(json.loads(messages.metadata_of(raw)))
+    assert sorted(emojis) == [
+        Emoji(2, "button", False), Emoji(3, "poll", True), Emoji(big, "in_embed", False), Emoji(big + 1, "fwd", True),
+    ]
+    assert sorted(stickers) == [Sticker(5, "wave", 4), Sticker(6, "old", 1)]
+    # Too long for an id: someone typed it.
+    assert expressions.in_text(f"<:x:{2**63}> <:y:99>") == []
+
+
+def test_images_are_stored_and_missing_ones_not_asked_for_again(monkeypatch):
+    real = asyncio.sleep
+    monkeypatch.setattr(asyncio, "sleep", lambda _: real(0))
+    waiting = {("custom_emojis", 1): Emoji(1, "a", True), ("custom_emojis", 2): Emoji(2, "b", False),
+               ("stickers", 3): Sticker(3, "c", 3), ("stickers", 4): Sticker(4, "d", 4), ("stickers", 5): Sticker(5, "e", 2)}
+    stored, asked = {}, []
+
+    class Failed(discord.HTTPException):
+        def __init__(self, status):
+            self.status = status
+
+    class Db:
+        async def expressions_to_store(self, limit):
+            return tuple([tuple(i) for (t, _), i in waiting.items() if t == table] for table in ("custom_emojis", "stickers"))
+
+        async def save_expression_image(self, table, item_id, image):
+            stored[table, item_id] = image
+            del waiting[table, item_id]
+
+    async def get_from_cdn(url):
+        asked.append(url)
+        if "/2." in url:
+            raise Failed(404)
+        if "/5." in url:
+            raise Failed(503)
+        return b"image"
+
+    async def run():
+        bot = NS(db=Db(), http=NS(get_from_cdn=get_from_cdn), expressions=Expressions(None))
+        task = asyncio.create_task(expressions.run_images(bot))
+        for _ in range(50):
+            await real(0)
+        bot.expressions.images_due.set()
+        for _ in range(50):
+            await real(0)
+        task.cancel()
+
+    asyncio.run(run())
+    assert stored == {("custom_emojis", 1): b"image", ("custom_emojis", 2): None, ("stickers", 3): b"image", ("stickers", 4): b"image"}
+    cdn = "https://cdn.discordapp.com"
+    assert asked[:4] == [
+        f"{cdn}/emojis/1.webp?animated=true", f"{cdn}/emojis/2.webp?animated=true&quality=lossless",
+        f"{cdn}/stickers/3.json", "https://media.discordapp.net/stickers/4.gif",
+    ]
+    assert set(asked[4:]) == {f"{cdn}/stickers/5.png"} and len(asked) >= 6  # only the outage is tried again
 
 
 def test_details_are_read_once_per_import(monkeypatch):

@@ -101,6 +101,37 @@ create table if not exists
 
 create index if not exists reactions_guild_user_index on reactions (guild_id, user_id);
 
+-- Reactions Discord counts that no row stands for: bots' ones, and a
+-- person's second one with the same emoji (normal and super).
+create table if not exists
+    reaction_extras (
+        message_id numeric not null,
+        emoji text not null,
+        count integer not null,
+        primary key (message_id, emoji)
+    );
+
+-- Custom emojis and stickers people used. stored is when the image was
+-- downloaded; one that is stored without an image was gone by then.
+create table if not exists
+    custom_emojis (
+        emoji_id numeric not null primary key,
+        name text not null,
+        animated boolean not null default false,
+        image bytea null,
+        stored timestamp null
+    );
+
+-- format is Discord's: 1 PNG, 2 animated PNG, 3 Lottie (JSON), 4 GIF.
+create table if not exists
+    stickers (
+        sticker_id numeric not null primary key,
+        name text not null,
+        format smallint not null,
+        image bytea null,
+        stored timestamp null
+    );
+
 -- Channels with a period being read again: how far it got, and the message
 -- it stops before. Stopped ones failed and wait for /import with "continue".
 create table if not exists

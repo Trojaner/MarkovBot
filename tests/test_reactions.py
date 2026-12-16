@@ -8,9 +8,10 @@ import discord
 import pytest
 
 from markovbot import importer, reactions
+from markovbot.expressions import Emoji, Expressions
 from markovbot.insights.periods import parse_period
 from markovbot.live import LiveCog
-from markovbot.reactions import ReactionEvent
+from markovbot.reactions import ReactionCount, ReactionEvent
 
 PEPE = NS(id=42, name="pepe", animated=True)
 HEART = NS(id=None, name="❤️")
@@ -19,6 +20,7 @@ HEART = NS(id=None, name="❤️")
 class FakeDb:
     def __init__(self):
         self.messages, self.events, self.down = [], [], False
+        self.counts, self.known, self.emojis = [], [], []
         self.rereads, self.stopped, self.pending, self.newest = {}, set(), [], None
 
     async def insert_messages(self, rows):
@@ -49,10 +51,17 @@ class FakeDb:
     async def add_pending_import(self, channel_id, user_id):
         self.pending.append(channel_id)
 
-    async def apply_reactions(self, events):
+    async def apply_reactions(self, events, counts=()):
         if self.down:
             raise ConnectionError("database is down")
         self.events.extend(events)
+        self.counts.extend(counts)
+
+    async def known_reactions(self, counts):
+        return {c for c in counts if c in self.known}
+
+    async def save_expressions(self, emojis, stickers):
+        self.emojis += emojis
 
 
 async def add_messages(rows):
@@ -66,8 +75,9 @@ async def nothing(*_):
 def make_bot(live_ingest="imported"):
     loaded = asyncio.Event()
     loaded.set()
+    db = FakeDb()
     return NS(
-        db=FakeDb(),
+        db=db, expressions=Expressions(db),
         mirror=NS(channels={(10, 20)}, loaded=loaded, add_messages=add_messages,
                   deleted_among=lambda ids: [], missing=lambda *_: []),
         config=NS(live_ingest=live_ingest, semantic_auto_embed=False),
@@ -163,11 +173,17 @@ def test_import_stores_who_reacted_and_rereads_a_message_that_failed(monkeypatch
         bot = make_bot()
         await importer.run_import(bot, channel, after_id=100)
         assert [row[0] for row in bot.db.messages] == [101, 102, 103]
+        # What was stored for the emoji goes first, then who uses it now.
         assert bot.db.events == [
+            ReactionEvent(101, 10, 20, None, "👍", "👍", removed=True),
             ReactionEvent(101, 10, 20, 31, "👍", "👍"),
+            ReactionEvent(102, 10, 20, None, "42", "pepe", True, removed=True),
             ReactionEvent(102, 10, 20, 31, "42", "pepe", True),
             ReactionEvent(102, 10, 20, 32, "42", "pepe", True),
         ]
+        # As Discord counts them: the bot and the second super reaction too.
+        assert bot.db.counts == [ReactionCount(101, "👍", 2), ReactionCount(102, "42", 3)]
+        assert bot.db.emojis == [Emoji(42, "pepe", True)]
     asyncio.run(run())
 
 
@@ -231,8 +247,21 @@ def test_a_period_is_read_again_and_continues_after_an_outage(no_waits, monkeypa
         assert (after_id, until_id) == (first, end)
         await importer.run_import(bot, channel, after_id=after_id, until_id=until_id)
         assert starts == [first - 1, first]
-        assert [event.message_id for event in bot.db.events] == [first, first + 5, end - 1]
+        assert [event.message_id for event in bot.db.events if not event.removed] == [first, first + 5, end - 1]
         assert bot.db.rereads == {} and bot.db.pending == []
+    asyncio.run(run())
+
+
+def test_a_period_does_not_ask_who_reacted_when_everyone_is_stored(no_waits):
+    first, end = parse_period("2024").message_ids()
+    channel = make_channel([(first, 99), (first + 5, 0)], [])  # asking about the first would fail
+
+    async def run():
+        bot = make_bot()
+        bot.db.newest = end
+        bot.db.known = [ReactionCount(first, "👍", 1)]
+        await importer.import_period(bot, channel, parse_period("2024"), FakeContext())
+        assert {event.message_id for event in bot.db.events} == {first + 5}
     asyncio.run(run())
 
 

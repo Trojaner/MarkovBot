@@ -15,7 +15,7 @@ import asyncio
 import base64
 import json
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Iterable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable
 
 import aiohttp
 import discord
@@ -42,10 +42,10 @@ MAX_JSON = 4096
 
 REQUEST_INTERVAL = 1.05
 AVATAR_SIZE = 256
-AVATAR_INTERVAL = 0.25
-AVATAR_IDLE = 60.0
-AVATAR_RETRY = 900.0  # for images that could not be read
-AVATAR_BATCH = 200
+IMAGE_INTERVAL = 0.25
+IMAGE_IDLE = 60.0
+IMAGE_RETRY = 900.0  # for images that could not be read
+IMAGE_BATCH = 200
 MAX_AVATAR_BYTES = 8 * 1024 * 1024
 UNREACHABLE = (discord.HTTPException, aiohttp.ClientError, OSError, TimeoutError)
 
@@ -336,23 +336,38 @@ async def _download(bot: "MarkovBot", user_id: int, guild_id: int, key: str) -> 
 
 async def run_avatars(bot: "MarkovBot") -> None:
     """Store the avatars of known people, a few a second."""
+
+    async def download(user_id: int, guild_id: int, key: str) -> None:
+        await _download(bot, user_id, guild_id, key)
+
+    await store_images("Avatars", bot.profiles.avatars_due, bot.db.avatars_to_store, download)
+
+
+async def store_images(
+    what: str,
+    wanted: asyncio.Event,
+    find: Callable[[int], Awaitable[list[tuple]]],
+    download: Callable[..., Awaitable[None]],
+) -> None:
+    """Download and store what ``find`` says is missing, and look again
+    when ``wanted`` is set. Never returns."""
     while True:
-        bot.profiles.avatars_due.clear()
+        wanted.clear()
         due = []
         try:
-            due = await bot.db.avatars_to_store(AVATAR_BATCH)
-            for user_id, guild_id, key in due:
+            due = await find(IMAGE_BATCH)
+            for item in due:
                 try:
-                    await _download(bot, user_id, guild_id, key)
+                    await download(*item)
                 except UNREACHABLE as exc:
-                    print(f"Avatars: {key} of {user_id} could not be read: {exc!r}")
-                await asyncio.sleep(AVATAR_INTERVAL)
+                    print(f"{what}: {item} could not be read: {exc!r}")
+                await asyncio.sleep(IMAGE_INTERVAL)
         except Exception as exc:
-            print(f"Avatars: stopped for now ({exc!r})")
+            print(f"{what}: stopped for now ({exc!r})")
             due = []
-        if len(due) < AVATAR_BATCH:
-            await asyncio.sleep(AVATAR_IDLE)
+        if len(due) < IMAGE_BATCH:
+            await asyncio.sleep(IMAGE_IDLE)
             try:
-                await asyncio.wait_for(bot.profiles.avatars_due.wait(), AVATAR_RETRY)
+                await asyncio.wait_for(wanted.wait(), IMAGE_RETRY)
             except asyncio.TimeoutError:
                 pass

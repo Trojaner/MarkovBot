@@ -251,14 +251,16 @@ async def _run_import(
     if not quiet and (reread or bot.import_state_ok):
         began = await bot.db.import_started(channel.id, reread)
     reacted: list[reactions.ReactionEvent] = []
+    counted: list[reactions.ReactionCount] = []
 
     async def flush() -> None:
-        nonlocal batch, reacted, count, imported, swept, present, people
+        nonlocal batch, reacted, counted, count, imported, swept, present, people
         if not batch:
             return
         imported += await messages.store(bot, batch)
-        await bot.db.apply_reactions(reacted)
-        reacted = []
+        # Removals first: they would otherwise split the write in two per emoji.
+        await reactions.store(bot, sorted(reacted, key=lambda event: not event.removed), counted)
+        reacted, counted = [], []
         await messages.remove_missing(bot, channel.id, swept, batch[-1].message_id, present)
         swept, present = batch[-1].message_id, []
         count += len(batch)
@@ -308,7 +310,12 @@ async def _run_import(
                 # Before last_seen moves on, so that a message whose
                 # reactions failed to load is read again.
                 if person and message.reactions:
-                    reacted.extend(await reactions.fetch(message))
+                    known = set()
+                    if reread:
+                        known = await bot.db.known_reactions(reactions.counts_of(message))
+                    found = await reactions.fetch(message, {emoji for _, emoji, _ in known})
+                    reacted += found[0]
+                    counted += found[1]
                 last_seen = message.id
 
                 fetched += 1

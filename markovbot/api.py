@@ -25,10 +25,10 @@ from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
 
-from . import api_commands, api_context, i18n, messages, profiles
+from . import api_commands, api_context, i18n, messages, profiles, reactions
 from .insights.periods import parse_period
 from .markov import generator
-from .reactions import ReactionEvent
+from .reactions import ReactionCount, ReactionEvent
 from .semantic import backfill as semantic_backfill
 
 if TYPE_CHECKING:
@@ -233,6 +233,26 @@ def parse_reactions(payload: Any) -> list[ReactionEvent]:
     return events
 
 
+def parse_counts(payload: Any, name: str) -> list[ReactionCount]:
+    """How many reactions Discord counts per message and emoji."""
+    items = payload.get(name, []) if isinstance(payload, dict) else None
+    if not isinstance(items, list) or len(items) > MAX_REACTIONS_PER_REQUEST:
+        raise BadRequest(f"{name} must be a list of at most {MAX_REACTIONS_PER_REQUEST}")
+    found = []
+    for index, item in enumerate(items):
+        try:
+            if not isinstance(item, dict):
+                raise BadRequest("must be an object")
+            count = item.get("count")
+            if not isinstance(count, int) or isinstance(count, bool) or not 0 < count < 2**31:
+                raise BadRequest("count must be a positive integer")
+            message_id = _snowflake(item.get("message_id"), "message_id")
+            found.append(ReactionCount(message_id, _emoji(item.get("emoji"))["emoji"], count))
+        except BadRequest as error:
+            raise BadRequest(f"{name}[{index}]: {error}") from None
+    return found
+
+
 @web.middleware
 async def _auth(request: web.Request, handler):
     if request.path == "/api/health":
@@ -373,13 +393,28 @@ async def _profiles(request: web.Request) -> web.Response:
 async def _reactions(request: web.Request) -> web.Response:
     bot: MarkovBot = request.app[BOT_KEY]
     try:
-        events = parse_reactions(await request.json())
+        payload = await request.json()
+        events, counts = parse_reactions(payload), parse_counts(payload, "counts")
     except BadRequest as error:
         return web.json_response({"error": str(error)}, status=400)
     except ValueError:
         return web.json_response({"error": "body must be JSON"}, status=400)
-    await bot.db.apply_reactions(events)
+    await reactions.store(bot, events, counts)
     return web.json_response({"received": len(events)})
+
+
+async def _known_reactions(request: web.Request) -> web.Response:
+    """Whether the people behind each count are stored already, so that an
+    importer need not ask Discord who they are."""
+    bot: MarkovBot = request.app[BOT_KEY]
+    try:
+        counts = parse_counts(await request.json(), "counts")
+    except BadRequest as error:
+        return web.json_response({"error": str(error)}, status=400)
+    except ValueError:
+        return web.json_response({"error": "body must be JSON"}, status=400)
+    known = await bot.db.known_reactions(counts)
+    return web.json_response({"known": [count in known for count in counts]})
 
 
 async def _period(request: web.Request) -> web.Response:
@@ -517,6 +552,7 @@ def create_app(bot: "MarkovBot", key: str) -> web.Application:
     app.router.add_post("/api/deletions", _deletions)
     app.router.add_post("/api/profiles", _profiles)
     app.router.add_post("/api/reactions", _reactions)
+    app.router.add_post("/api/reactions/known", _known_reactions)
     app.router.add_post("/api/period", _period)
     app.router.add_get("/api/commands", _commands)
     app.router.add_post("/api/commands/{name}", _run_command)

@@ -206,16 +206,39 @@ def test_plain_and_custom_emojis_are_keyed_apart():
     assert reactions.emoji_fields(PEPE) == {"emoji": "42", "name": "pepe", "animated": True}
 
 
+class FakePost:
+    def __init__(self, channel, content, embed):
+        self.channel, self.content, self.embed = channel, content, embed
+
+    async def edit(self, embed=None, **_):
+        self.embed = embed
+        self.channel.edits += 1
+
+
+class FakeTextChannel:
+    """Where the command ran; the import's messages after its first answer go here."""
+
+    def __init__(self):
+        self.posts, self.edits = [], 0
+
+    async def send(self, content=None, embed=None, **_):
+        self.posts.append(FakePost(self, content, embed))
+        return self.posts[-1]
+
+
 class FakeContext:
+    """Its followup and edit go through the interaction token, which expires after 15 minutes."""
+
     def __init__(self):
         self.guild, self.guild_id, self.sent = None, None, []
         self.followup = self
+        self.channel = FakeTextChannel()
 
     async def send(self, content=None, **_):
         self.sent.append(content)
 
     async def edit(self, **_):
-        pass
+        raise AssertionError("an import must not edit the interaction reply")
 
 
 def make_channel(history, starts):
@@ -299,7 +322,7 @@ def test_a_failed_period_waits_and_continues_where_it_stopped(no_waits, monkeypa
         with pytest.raises(ValueError):
             await importer.import_period(bot, channel, parse_period("2024"), ctx)
         assert await bot.db.list_rereads() == []  # would fail again every few minutes
-        assert "`continue`" in ctx.sent[-1]
+        assert "`continue`" in ctx.channel.posts[-1].content
 
         bot.db.insert_messages = insert
         await importer.continue_period(bot, channel, ctx)
@@ -321,6 +344,18 @@ def test_a_period_stops_at_the_newest_stored_message(no_waits):
         channel = make_channel([(101, 0), (102, 0), (103, 0)], [])
         await importer.import_period(bot, channel, parse_period("all time"), FakeContext())
         assert [row[0] for row in bot.db.messages] == [101, 102]
+    asyncio.run(run())
+
+
+def test_progress_and_the_result_are_messages_in_the_channel(no_waits, monkeypatch):
+    monkeypatch.setattr(importer, "IMPORT_BATCH_SIZE", 1)
+
+    async def run():
+        bot, ctx = make_bot(), FakeContext()
+        await importer.run_import(bot, make_channel([(101, 0), (102, 0), (103, 0)], []), after_id=100, ctx=ctx)
+        progress, done = ctx.channel.posts
+        assert progress.embed.description == "Imported messages: 3" and ctx.channel.edits == 2
+        assert done.embed.description == "Done: Imported 3 messages"
     asyncio.run(run())
 
 

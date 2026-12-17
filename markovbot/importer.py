@@ -96,6 +96,17 @@ TRANSIENT_ERRORS = (
 )
 
 
+async def post(ctx: discord.ApplicationContext, what: str, **kwargs) -> discord.Message | None:
+    """Send a message to the channel the command ran in. An import outlasts
+    the interaction token's 15 minutes, so everything after the first
+    answer is a normal message of the bot's own."""
+    try:
+        return await ctx.channel.send(**kwargs)
+    except (discord.HTTPException, aiohttp.ClientError, OSError) as exc:
+        print(f"Could not {what}: {exc}")
+        return None
+
+
 async def run_import(
     bot: "MarkovBot",
     channel: discord.TextChannel,
@@ -138,10 +149,7 @@ async def run_import(
             except Exception as exc:
                 print(f"/import: could not mark the re-read as stopped: {exc}")
             if ctx:
-                await try_message(
-                    ctx.followup.send(T(i18n.of(bot, ctx), "reread_stopped"), ephemeral=True),
-                    "send import stopped notice",
-                )
+                await post(ctx, "send import stopped notice", content=T(i18n.of(bot, ctx), "reread_stopped"))
         elif bot.import_state_ok:
             try:
                 await bot.db.remove_pending_import(channel.id)
@@ -252,9 +260,10 @@ async def _run_import(
         began = await bot.db.import_started(channel.id, reread)
     reacted: list[reactions.ReactionEvent] = []
     counted: list[reactions.ReactionCount] = []
+    progress_message: discord.Message | None = None
 
     async def flush() -> None:
-        nonlocal batch, reacted, counted, count, imported, swept, present, people
+        nonlocal batch, reacted, counted, count, imported, swept, present, people, progress_message
         if not batch:
             return
         imported += await messages.store(bot, batch)
@@ -278,9 +287,10 @@ async def _run_import(
         if ctx:
             progress = embeds.info(T(lang, "progress_title"), lang=lang)
             progress.description = T(lang, "reread_progress" if reread else "progress", count=i18n.num(lang, count))
-            await try_message(
-                ctx.edit(embed=progress), "update import progress"
-            )
+            if progress_message is None:
+                progress_message = await post(ctx, "post import progress", embed=progress)
+            else:
+                await try_message(progress_message.edit(embed=progress), "update import progress")
 
     last_seen = latest_message_id
     retries = 0
@@ -352,10 +362,7 @@ async def _run_import(
                     paused.description = T(
                         lang, "paused", count=i18n.num(lang, count)
                     )
-                    await try_message(
-                        ctx.followup.send(embed=paused),
-                        "send import paused notice",
-                    )
+                    await post(ctx, "send import paused notice", embed=paused)
                 return
             delay = min(2**retries, 60)
             print(
@@ -400,6 +407,4 @@ async def _run_import(
             count=i18n.num(lang, count),
             new=i18n.num(lang, imported),
         )
-        await try_message(
-            ctx.followup.send(embed=done), "send import completion notice"
-        )
+        await post(ctx, "send import completion notice", embed=done)
